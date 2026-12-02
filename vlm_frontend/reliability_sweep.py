@@ -158,7 +158,7 @@ def main():
     ap.add_argument("--rescore", default=None, help="earlier run folder: reuse its VLM answers instead of asking")
     a = ap.parse_args()
     run = new_run("vlm_reliability" + ("_rescore" if a.rescore else ""), [__file__, str(HERE / "main.py"), str(HERE / "prompt_sweep.py"),
-                                      str(HERE.parent / "lidar_backend" / "clearance_check.py")], a.run)
+                                      str(HERE.parent / "lidar_backend")], a.run)
 
     jobs = defaultdict(list)                                    # scene dir -> [(bay number, bay index, level)]
     for d in map(Path, a.datasets):
@@ -208,7 +208,7 @@ def main():
         truth = scene_truth(scene)
         floor = true_floor(scene)
         rgb, K, T_world_cam = fe.load_scene(scene)
-        scans, _ = fe.load_scans(scene)
+        scans = fe.load_scans(scene)
         parts = scenes[scene]["parts"]
         by_tag = {p["tag"]: p for p in parts}
         for (sc, (bay, bay_idx, level)), ans in zip(all_jobs, answers):
@@ -235,7 +235,7 @@ def main():
                                     left_upright=boundary("left_upright"), right_upright=boundary("right_upright"),
                                     upper_bound=boundary("upper_beam"), lower_bound=boundary("lower_beam"))
             try:
-                fe.check_clearance(scans, rgb, K, T_world_cam, query)
+                fe.check_clearance(fe.one_image_views(scans, K, T_world_cam, query), query.cargo)
                 row["backend"] = "returned"
             except (NotImplementedError, ValueError) as e:
                 row["backend"] = f"{type(e).__name__}: {e}"

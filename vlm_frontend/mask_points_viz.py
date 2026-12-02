@@ -98,8 +98,9 @@ def analyse(scene: Path, sc: dict, rgb, K, T, pts, origin, hit, cat, bay, bi, lv
 
     cube, err = None, None
     try:
-        n, off, *_ = cc.estimate_front_plane(pts, K, T, query)
-        cube = cc.bay_cube(pts, K, T, query, n, off, origin[None])
+        views = [cc.View(cc.LidarScan(pts, origin), K, T, query)]
+        n, off, *_ = plane = cc.estimate_front_plane(views)
+        cube = cc.bay_cube(views, plane)
     except ValueError as e:
         err = str(e)
 
@@ -331,7 +332,7 @@ def main():
     if a.masks == "vlm" and a.answers is None:
         ap.error("--masks vlm needs --answers")
     root = Path(__file__).resolve().parents[1]
-    run = new_run(f"mask_points_{a.masks}", [__file__, root / "lidar_backend/clearance_check.py",
+    run = new_run(f"mask_points_{a.masks}", [__file__, root / "lidar_backend",
                                               root / "vlm_frontend/grid_viz.py", root / "vlm_frontend/main.py"], a.run)
     md = [f"# LiDAR points on the boundary masks (masks: {a.masks})\n",
           "Per mask: mask pixels; LiDAR points (reference scan) projecting onto it; of those, visible to the camera "
@@ -343,7 +344,7 @@ def main():
         scene, want = Path(scene_s), bays_s.split(",")
         sc = json.loads((scene / "scene.json").read_text())
         rgb, K, T = fe.load_scene(scene)
-        ref = fe.load_scans(scene, sweep=False)[0][0]
+        ref = fe.load_scans(scene, sweep=False)[0]
         pts = ref.points
         hit, cat = point_truth(scene, sc)
         jobs = []

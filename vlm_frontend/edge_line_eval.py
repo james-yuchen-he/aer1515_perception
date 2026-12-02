@@ -233,7 +233,7 @@ def main():
     ap.add_argument("--figs", type=int, default=0, help="draw this many bays per dataset")
     a = ap.parse_args()
     root = Path(__file__).resolve().parents[1]
-    run = new_run(f"edge_line_{a.masks}", [__file__, root / "lidar_backend/clearance_check.py"])
+    run = new_run(f"edge_line_{a.masks}", [__file__, root / "lidar_backend"])
     (run / "figs").mkdir(exist_ok=True)
     rows = []
     for d in map(Path, a.datasets):
@@ -248,9 +248,8 @@ def main():
             gray_raw = rgb.astype(float) @ [0.299, 0.587, 0.114]
             gray = ndimage.gaussian_filter(gray_raw, EDGE_SIGMA_PX)
             segs = lsd_segments(gray_raw)
-            scans = fe.load_scans(scene, sweep=False)[0]
+            scans = fe.load_scans(scene, sweep=False)
             pts = np.concatenate([s.points for s in scans])
-            origins = np.array([s.origin for s in scans])
             for bay, bi, lv, query in bay_queries(scene, rgb, list(js.values()), a.masks, a.answers):
                 row = dict(dataset=d.name, scene=sname, bay=bay, level=lv)
                 rows.append(row)
@@ -258,8 +257,9 @@ def main():
                     row["error"] = query
                     continue
                 try:
-                    n, off, *_ = cc.estimate_front_plane(pts, K, T, query)
-                    cube = cc.bay_cube(pts, K, T, query, n, off, origins)
+                    views = cc.one_image_views(scans, K, T, query)
+                    n, off, *_ = plane = cc.estimate_front_plane(views)
+                    cube = cc.bay_cube(views, plane)
                 except ValueError as e:
                     row["error"] = str(e)
                     continue

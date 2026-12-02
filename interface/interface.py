@@ -39,10 +39,11 @@ class BayCubeQuery:
     bay_id: str                         # Key used by LiDAR backend to look up known bay (W, D, H)
     cargo: list[CargoSpec]              # Cargo item(s) the front end wants evaluated (open vocabulary)
 
-    # Front-Face Structural Boundaries (from VLM + SAM)
-    left_upright: FrontBoundaryMask
-    right_upright: FrontBoundaryMask
-    upper_bound: FrontBoundaryMask | None   # Top shelf beam (or lintel); at least one of upper/lower is required
+    # Front-Face Structural Boundaries (from VLM + SAM), in one image. None: the boundary is not seen in that image.
+    # Over all the views given to the backend, each of the four boundaries must be seen somewhere (a view may miss any).
+    left_upright: FrontBoundaryMask | None
+    right_upright: FrontBoundaryMask | None
+    upper_bound: FrontBoundaryMask | None   # Top shelf beam (or lintel)
     lower_bound: FrontBoundaryMask | None   # Bottom shelf beam, or the floor mask (is_floor) for a floor-level bay
 
 

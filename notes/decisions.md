@@ -92,3 +92,23 @@ Add new items at the bottom of the relevant section; if one is reversed, strike 
   pallets that could still be added.
 - **Partial pallets are filled by random supported columns** (not front-to-back). *Why:* this covers both easy and
   occluded cases. It differs from the zone scenes, which load from the wall side forward.
+- **Keep the camera-visibility (z-buffer) test in the LiDAR backend** (2026-12-01). *Why:* dropping it to simplify
+  `camera.py` cost nothing with one scan but, with the sweep, put hidden post / shelf points on the upright masks,
+  moving the left edges up to 0.8 in inwards and adding 2 wrong "no" verdicts on 57 questions
+  (`log/2026-12-01_visibility_ablation.md`).
+- **Each LiDAR scan is matched only to the masks of the image taken with it** (2026-12-01, user's call). Each image
+  gets its own SAM 3 masks and GPT pick; the backend estimates each cube edge per view and keeps the median; scans
+  without an image only feed the occupancy grid. *Why:* the camera at the same pose sees what its scan sees, so hidden
+  points from other poses never reach the masks. *Cost:* sweep scans no longer narrow the cube (sweep datasets:
+  correct 28 → 22, wrong 2 → 1, `log/2026-12-01_per_view_pairing.md`).
+- **No "uprights" fallback for a missing beam** (2026-12-01, user's call). A lower / upper bound no view shows is an
+  error (no verdict), not the foot / top of the upright masks. *Why:* uprights span the whole rack, so the fallback
+  put the edge at the rack top or floor: 1.3–3.1 m off in all 3 cases seen, and a too-tall cube can give a wrong sure
+  "yes" (`log/2026-12-01_drop_uprights_fallback.md`).
+- **Scans are fused at their true poses; no odometry noise, no ICP** (2026-12-01, user's call). Results come from the
+  standalone dataset views; `teleop_rack.py` is kept for the demo video and also uses true poses. *Why:* the paper's
+  claims are about the bay-fit pipeline, not localization; registration added code and failure modes the numbers
+  don't need. ICP is in commit 3e026d92 if real-robot data needs it (`log/2026-12-01_true_poses_only.md`).
+- **The floor plane is fitted to every floor-mask LiDAR point** (2026-12-02, user's call: warehouse floor assumed
+  flat). No region around the opening. *Why:* simpler; on the sweep eval no verdict changed and the floor bound moved
+  ≤ 0.26 in (`log/2026-12-02_floor_plane_all_points.md`). Revisit for uneven real floors.

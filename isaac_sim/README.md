@@ -178,7 +178,7 @@ hands over to the keyboard: W/S drive, A/D turn, Shift faster, `[ ]` bay to ask 
 R registration on/off, K odometry kick, V camera, Esc save and quit (full list in the script's docstring). Each P
 press (from a standstill) takes a LiDAR keyframe and the robot camera's image, registers the keyframe onto the map
 (scan-to-map planar ICP), then runs SAM 3 and GPT (`vlm_frontend/frontend_server.py`, a dl-env process started by the
-script, SAM 3 loaded once) and the LiDAR backend (front plane, bay cube, `occupancy_grid_3d` over all keyframes).
+script, SAM 3 loaded once) and the LiDAR backend (front plane, bay cube, `occupancy_grid_2d` over all keyframes).
 Docked "Pipeline" window: SAM 3 masks, GPT prompt / answer / picked masks, the 3D box drawn into the image with its
 errors against the true opening, the occupancy grid next to the truth, the floor map. Viewport: map points,
 before/after-ICP flash, live scan, true / odometry / registered paths, the estimated box and the true opening, the

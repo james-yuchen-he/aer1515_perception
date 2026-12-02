@@ -1,5 +1,32 @@
 # LiDAR backend — method reference
 
+## Current backend: rack-bay clearance check (2026-12-01)
+
+Entry point `lidar_backend/clearance_check.py` → `check_clearance(views, cargo)`; callers use
+`import clearance_check as cc` and `cc.<name>` (the module's `__all__` lists the public API). A `View` is one robot
+stop: its LiDAR scan and, if an image was taken with it, that camera and the masks picked in that image; each scan
+is matched only to its own image's masks, each cube edge is the median of its per-view estimates, and scans without
+an image only feed the occupancy grid (2026-12-01, `log/2026-12-01_per_view_pairing.md`). Single image:
+`one_image_views(scans, K, T_world_cam, query)`. One module per step:
+
+| module | step | main functions |
+|---|---|---|
+| `bay_cube.py` | views (`View`) · 1. front plane (vertical RANSAC through every view's beam points) · 2. bay cube (opening between the four boundaries, per-view edges → median, extruded by the bay depth) | `View`, `one_image_views`, `estimate_front_plane`, `bay_cube` → `BayCubeBuilder` (one method per edge), `BayCube`, `EdgeEstimates`; per-view geometry `upright_inner_edge`, `beam_edge`, `floor_height` |
+| `occupancy.py` | 3. top-down UNKNOWN / FREE / OCCUPIED grid of the cube from every scan's rays (2D ray casting) | `occupancy_grid_2d` |
+| `fit_check.py` | 4. height check + footprint search with NFPA 13 flue / upright clearances → fits / does not fit / not sure | `fit_verdict`, `placements`, `get_load_top_height` |
+| `camera.py` | LiDAR points ↔ image masks (projection, z-buffer visibility, pixels cast onto a plane) | `camera_view`, `points_in_mask`, `pixels_on_plane` |
+| `params.py` | every tuning constant, grouped by step, with its justification | — |
+| `scan_fusion.py` | multi-scan input: every scan in the map frame at its true pose, with its sensor origin (no odometry noise or ICP since 2026-12-01) | `LidarScan`, `apply` |
+
+The method details are in each module's docstring. Refactored from one 673-line `clearance_check.py` on 2026-12-01
+with bit-identical outputs (log `log/2026-12-01_lidar_backend_refactor.md`).
+
+---
+
+## Archived: pallet-deck surface backend (before 2026-12-01)
+
+Everything below describes the deck-surface backend, now in `archive/lidar_backend/` (paths below are pre-archive).
+
 Turns pixel proposals (currently oracle seeds) plus the LiDAR scan into a deck plane, a pallet footprint with
 per-side edge evidence, a top-down occupancy grid, and a surface score. Code: `lidar_backend/` (system Python, from
 the project root). Works on the multi-pallet scene format (`scene.json` with a `pallets` list); the single-pallet

@@ -10,7 +10,7 @@ and is compared with the question's answer. Alongside, the same check on the tru
 cells (grid_viz.truth_grid: every truly empty cell FREE) separates fit-check / cube errors from occupancy-grid errors.
 
 A configuration is <scans>:<grid>, as in grid_viz (ref = the scan taken with the image, sweep = + the sweep scans;
-2d / 3d occupancy grid). Masks: --masks truth (true front-face masks) or --masks vlm --answers <reliability run>.
+2d occupancy grid). Masks: --masks truth (true front-face masks) or --masks vlm --answers <reliability run>.
 
 usage (from the project root):
     python vlm_frontend/fit_eval.py isaac_sim_scenes/firecode_rack_scenes_hard_25 isaac_sim_scenes/firecode_rack_scenes_hard
@@ -86,7 +86,7 @@ def summarize(rows, configs) -> list[str]:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("datasets", nargs="+")
-    ap.add_argument("--configs", nargs="+", default=["ref:3d"])
+    ap.add_argument("--configs", nargs="+", default=["ref:2d"])
     ap.add_argument("--masks", choices=["truth", "vlm"], default="truth")
     ap.add_argument("--answers", type=Path, help="reliability_sweep run folder with the saved GPT picks (--masks vlm)")
     ap.add_argument("--no_figs", action="store_true")
@@ -111,14 +111,14 @@ def main():
 
     root = Path(__file__).resolve().parents[1]
     run = new_run(f"fit_eval_{a.masks}" + (f"_{a.tag}" if a.tag else ""),
-                  [__file__, root / "lidar_backend/clearance_check.py", root / "vlm_frontend/grid_viz.py"], a.run)
+                  [__file__, root / "lidar_backend", root / "vlm_frontend/grid_viz.py"], a.run)
     rows = []
     for scene in sorted(jobs):
         sc = json.loads((scene / "scene.json").read_text())
         rgb, K, T = fe.load_scene(scene)
-        sets = {"ref": fe.load_scans(scene, sweep=False)[0]}
+        sets = {"ref": fe.load_scans(scene, sweep=False)}
         if any(c.startswith("sweep") for c in a.configs):
-            sets["sweep"] = fe.load_scans(scene, True)[0]
+            sets["sweep"] = fe.load_scans(scene, True)
         for bay, bi, lv, query in bay_queries(scene, rgb, jobs[scene], a.masks, a.answers):
             res = {}
             for c in a.configs:
@@ -127,17 +127,9 @@ def main():
                 try:
                     if isinstance(query, str):
                         raise ValueError(query)
-                    pts = np.concatenate([s.points for s in scans])
-                    n, off, *_ = cc.estimate_front_plane(pts, K, T, query)
-                    cube = cc.bay_cube(pts, K, T, query, n, off, np.array([s.origin for s in scans]))
-                    if g_name == "3d":
-                        acc = cc.OccupancyGrid3D(cube)
-                        for scan in scans:
-                            acc.add(scan)
-                        res[c] = (cube, acc.grid)                     # grid per load height
-                    else:
-                        g2 = GRIDS[g_name](scans, cube)
-                        res[c] = (cube, lambda z_top, g2=g2: g2)
+                    views = cc.one_image_views(scans, K, T, query)
+                    cube = cc.bay_cube(views, cc.estimate_front_plane(views))
+                    res[c] = (cube, lambda z_top, g=GRIDS[g_name], scans=scans, cube=cube: g(scans, cube, z_top))
                 except ValueError as e:
                     print(f"{scene.parent.name}/{scene.name} bay {bay} [{c}]: {e}")
             for q in qs[scene, bay]:
@@ -146,7 +138,7 @@ def main():
                 row.update(dataset=scene.parent.name, verdicts={}, info={}, cube={})
                 panels = []
                 for c, (cube, grid_at) in res.items():
-                    grid = grid_at(cc.load_top(cube, cargo))
+                    grid = grid_at(cc.get_load_top_height(cube, cargo))
                     v, info = cc.fit_verdict(grid, cube, cargo)
                     row["verdicts"][c], row["info"][c] = label(v), info
                     try:
@@ -156,7 +148,8 @@ def main():
                     panels.append((c, grid, info, v))
                 if res:
                     cube, grid_at = next(iter(res.values()))
-                    below = dataclasses.replace(cube, hi=np.r_[cube.hi[:2], min(cube.hi[2], cc.load_top(cube, cargo))])
+                    top = min(cube.hi[2], cc.get_load_top_height(cube, cargo))
+                    below = dataclasses.replace(cube, hi=np.r_[cube.hi[:2], top])
                     tg = np.where(truth_grid(sc, below, grid_at(None).shape), cc.OCCUPIED, cc.FREE).astype(np.int8)
                     v, info = cc.fit_verdict(tg, cube, cargo)
                     row["verdicts"]["truth_grid"], row["info"]["truth_grid"] = label(v), info

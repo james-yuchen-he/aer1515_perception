@@ -7,16 +7,23 @@
 #   3. pass the annotated image to GPT 6.1 terra to pick out the masks that belongs to the left, right, upper, and lower bound of the target bay and fill out the data structure outlined in the interface and call the lidar backend to get the clearance check result. do no more than this. the backend will probably give a not implemented value error. it's ok. stop here.
 """VLM front end: SAM 3 rack-part masks -> GPT bay-boundary selection -> LiDAR backend clearance check.
 
+Every camera image is processed on its own: SAM 3 masks, then GPT picks the bay's boundary masks in that image, and
+the LiDAR scan taken with the image is matched to those masks only (see lidar_backend/bay_cube.View). A multi-view
+scene (view_<k>/) has one image per view; GPT may answer null in a non-reference view that does not show the bay.
+Sweep scans have no image: they only feed the occupancy grid.
+
 Usage (dl conda env, from the project root; OPENAI_API_KEY in the environment):
     python vlm_frontend/main.py isaac_sim_scenes/firecode_rack_scenes_hard_25/scene_002 --bay 34 \
-        [--model gpt-6.1-terra] [--effort high] [--detail original]
+        [--model gpt-6.1-terra] [--effort high] [--detail original] [--no_sweep]
 
 Writes a new run folder results/<date_time>_vlm_frontend_bay<NN>/ with command.txt and, under <dataset>/<scene>/:
-    annotated.png     RGB image with every mask's contour and name (U<k> upright, B<k> beam, F<k> floor)
-    masks.npz         masks (N, H, W) bool, tags (N,), classes (N,), scores (N,)
-    gpt_request.json  request sent to the VLM (image replaced by its path)
-    gpt_response.json raw VLM response
-    result.json       selected masks with their mean token log-probabilities, and the backend's result or error
+    <view>/annotated.png      RGB image with every mask's contour and name (U<k> upright, B<k> beam, F<k> floor)
+    <view>/masks.npz          masks (N, H, W) bool, tags (N,), classes (N,), scores (N,)
+    <view>/gpt_request.json   request sent to the VLM (image replaced by its path)
+    <view>/gpt_response.json  raw VLM response
+    result.json               per view, the selected masks with their mean token log-probabilities; the backend's
+                              result or error, and its per-view edge estimates
+<view> is "reference" for a single-image scene, view_<k> for a multi-view scene.
 """
 import argparse
 import base64
@@ -26,7 +33,6 @@ import json
 import math
 import re
 import sys
-import zlib
 from pathlib import Path
 
 import numpy as np
@@ -36,8 +42,8 @@ from scipy import ndimage
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))                    # interface/, run_dir.py
 sys.path.insert(0, str(ROOT / "lidar_backend"))  # clearance_check.py and its sibling imports
-from clearance_check import check_clearance                                          # noqa: E402
-from scan_fusion import LidarScan, PlanarICP, apply, perturb_pose                    # noqa: E402
+from clearance_check import View, bay_cube, check_clearance, estimate_front_plane, one_image_views  # noqa: E402
+from scan_fusion import LidarScan, apply                                             # noqa: E402
 from interface.interface import BayCubeQuery, CargoSpec, FrontBoundaryMask           # noqa: E402
 from run_dir import new_run, scene_out                                               # noqa: E402
 
@@ -84,6 +90,11 @@ For bay {bay}, pick the named masks that bound the bay's front face:
 the floor, the floor mask (F<k>).
 Use null only if the part is not outlined in the image."""
 
+# Added for the non-reference views of a multi-view scene, which may not show the bay at all.
+PROMPT_OTHER_VIEW = """
+This image is one of several views of the rack. If bay {bay} is not in this image, or you can't tell which opening \
+it is, answer null for every field."""
+
 
 # ---------------------------------------------------------------------------------------------- scene I/O
 def load_scene(scene: Path):
@@ -93,57 +104,49 @@ def load_scene(scene: Path):
     return rgb, np.array(sc["camera"]["K"]), np.array(sc["camera"]["T_world_cam"])
 
 
-def load_scans(scene: Path, sweep: bool = True, pose_noise: tuple[float, float] = (0.0, 0.0),
-               register: bool = False, seed: int = 0) -> tuple[list[LidarScan], list[dict]]:
-    """LiDAR scans of the scene in the world (map) frame, each with its sensor origin.
+def load_captures(scene: Path, sweep: bool = True) -> list[dict]:
+    """Every robot stop of the scene, at its true pose: its LiDAR scan in the world (map) frame and, if one was taken
+    with it, the image.
 
     Args:
-        scene:      Scene folder.
-        sweep:      Add the scene's other scans to the reference scan taken with the image: the other views of a
-                    multi-view scene (view_<k>/lidar.npy, true poses from scene.json["views"]), or else the
-                    stop-and-scan sweep across the bay (lidar_sweep.npz), if the scene has one.
-        pose_noise: (sigma_xy m, sigma_yaw deg) planar odometry error added to every sweep pose; the reference pose
-                    is exact (it defines the map frame with the camera).
-        register:   Correct the sweep poses by planar ICP onto the reference scan before use.
-        seed:       Seed of the pose noise (combined with the scene's path, so scenes get different draws).
+        scene: Scene folder.
+        sweep: Add the scene's other stops to the reference stop: the other views of a multi-view scene
+               (view_<k>/, true poses from scene.json["views"]), or else the stop-and-scan sweep across the bay
+               (lidar_sweep.npz, no images), if the scene has one.
 
     Returns:
-        scans: reference scan first, then the other views / the sweep scans left to right.
-        poses: per sweep scan, the pose error used (vs the true pose): translation (m) and yaw (deg), and the ICP
-               stats when registered.
+        Per stop, a dict: name ("reference", "view_<k>" or "sweep_<k>"), reference (bool), scan (LidarScan), rgb
+        ((H, W, 3) or None), K and T_world_cam (None without an image). The reference stop comes first.
     """
     sc = json.loads((scene / "scene.json").read_text())
     T_wl = np.array(sc["lidar"]["T_world_lidar"])
-    ref = apply(T_wl, np.load(scene / "lidar.npy"))
-    scans, poses = [LidarScan(ref, T_wl[:3, 3])], []
+    rgb, K, T_wc = load_scene(scene)
+    ref_name = next((v["dir"] for v in sc.get("views", []) if v["reference"]), "reference")
+    ref_scan = LidarScan(apply(T_wl, np.load(scene / "lidar.npy")), T_wl[:3, 3])
+    captures = [dict(name=ref_name, reference=True, scan=ref_scan, rgb=rgb, K=K, T_world_cam=T_wc)]
     path = scene / "lidar_sweep.npz"
-    if sweep and "views" in sc:                     # multi-view scene: the other views' scans, with their true poses
-        others = [v for v in sc["views"] if not v["reference"]]
-        extra = [(np.load(scene / v["dir"] / "lidar.npy"), np.array(v["T_world_lidar"])) for v in others]
+    if sweep and "views" in sc:                     # multi-view scene: the other views, with their true poses
+        extra = [dict(name=v["dir"], points=np.load(scene / v["dir"] / "lidar.npy"),
+                      T=np.array(v["T_world_lidar"]), T_world_cam=np.array(v["T_world_cam"]),
+                      rgb=np.array(Image.open(scene / v["dir"] / "rgb.png").convert("RGB")))
+                 for v in sc["views"] if not v["reference"]]
     elif sweep and path.exists():
         z = np.load(path)
-        extra = [(z["points"][z["scan"] == k], T) for k, T in enumerate(z["T_world_lidar"])]
+        extra = [dict(name=f"sweep_{k}", points=z["points"][z["scan"] == k], T=T, rgb=None, T_world_cam=None)
+                 for k, T in enumerate(z["T_world_lidar"])]
     else:
-        return scans, poses
-    rng = np.random.default_rng([seed, zlib.crc32(f"{scene.parent.name}/{scene.name}".encode())])
-    icp = PlanarICP(ref) if register else None
-    for pts, T_true in extra:
-        pts = pts.astype(np.float64)
-        T = perturb_pose(T_true, *pose_noise, rng) if any(pose_noise) else T_true
-        info = {"odometry_error": pose_error(T, T_true)}
-        if icp is not None:
-            T, stats = icp.register(pts, T)
-            info.update(registered_error=pose_error(T, T_true), icp=stats)
-        poses.append(info)
-        scans.append(LidarScan(apply(T, pts), T[:3, 3]))
-    return scans, poses
+        return captures
+    for e in extra:
+        T = e["T"]
+        captures.append(dict(name=e["name"], reference=False,
+                             scan=LidarScan(apply(T, e["points"].astype(np.float64)), T[:3, 3]), rgb=e["rgb"],
+                             K=None if e["rgb"] is None else K, T_world_cam=e["T_world_cam"]))
+    return captures
 
 
-def pose_error(T: np.ndarray, T_true: np.ndarray) -> dict:
-    """Translation (m) and yaw (deg) error of a pose."""
-    dR = T[:3, :3] @ T_true[:3, :3].T
-    return {"trans_m": float(np.linalg.norm(T[:3, 3] - T_true[:3, 3])),
-            "yaw_deg": float(np.degrees(np.arctan2(dR[1, 0], dR[0, 0])))}
+def load_scans(scene: Path, sweep: bool = True) -> list[LidarScan]:
+    """The scans of load_captures: reference scan first, then the other views / the sweep scans left to right."""
+    return [c["scan"] for c in load_captures(scene, sweep)]
 
 
 # ---------------------------------------------------------------------------------------------- steps 1-2: SAM 3
@@ -215,23 +218,26 @@ def annotate(rgb: np.ndarray, parts: list[dict]) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------------------------- step 3: VLM
-def answer_schema(parts: list[dict]) -> dict:
+def answer_schema(parts: list[dict], uprights_optional: bool = False) -> dict:
     """Strict JSON schema whose fields can only name masks of the right class that exist in this scene (the lower
-    bound may also be a floor mask)."""
+    bound may also be a floor mask). With uprights_optional, the uprights may be null too."""
     uprights = [p["tag"] for p in parts if p["cls"] == "upright"]
     beams = [p["tag"] for p in parts if p["cls"] == "beam"]
     floors = [p["tag"] for p in parts if p["cls"] == "floor"]
     beam_or_null = {"type": ["string", "null"], "enum": beams + [None]}
     lower_or_null = {"type": ["string", "null"], "enum": beams + floors + [None]}
+    upright = ({"type": ["string", "null"], "enum": uprights + [None]} if uprights_optional
+               else {"type": "string", "enum": uprights})
     return {"type": "object", "additionalProperties": False,
             "required": ["left_upright", "right_upright", "upper_beam", "lower_beam"],
-            "properties": {"left_upright": {"type": "string", "enum": uprights},
-                           "right_upright": {"type": "string", "enum": uprights},
+            "properties": {"left_upright": upright, "right_upright": upright,
                            "upper_beam": beam_or_null, "lower_beam": lower_or_null}}
 
 
-def ask_vlm(annotated: np.ndarray, bay: str, parts: list[dict], model: str, effort: str, detail: str):
-    """Ask the VLM which masks bound the bay.
+def ask_vlm(annotated: np.ndarray, bay: str, parts: list[dict], model: str, effort: str, detail: str,
+            other_view: bool = False):
+    """Ask the VLM which masks bound the bay. other_view: a non-reference view of a multi-view scene (the bay may not
+    be in it: PROMPT_OTHER_VIEW is added and every field may be null).
 
     Returns:
         (answer dict, answer text, [(token, logprob)] or None, logged request, raw response)
@@ -241,12 +247,13 @@ def ask_vlm(annotated: np.ndarray, bay: str, parts: list[dict], model: str, effo
     buf = io.BytesIO()
     Image.fromarray(annotated).save(buf, format="PNG")
     url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    prompt = PROMPT.format(bay=bay) + (PROMPT_OTHER_VIEW.format(bay=bay) if other_view else "")
     request = {
         "model": model, "reasoning": {"effort": effort}, "store": False,
-        "input": [{"role": "user", "content": [{"type": "input_text", "text": PROMPT.format(bay=bay)},
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt},
                                                {"type": "input_image", "image_url": url, "detail": detail}]}],
         "text": {"format": {"type": "json_schema", "name": "bay_bounds", "strict": True,
-                            "schema": answer_schema(parts)}},
+                            "schema": answer_schema(parts, uprights_optional=other_view)}},
         "include": ["message.output_text.logprobs"],
     }
     client = OpenAI()
@@ -281,27 +288,16 @@ def field_logprob(text: str, logprobs, field: str) -> float:
 
 
 # ---------------------------------------------------------------------------------------------- driver
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("scene")
-    ap.add_argument("--bay", required=True, help="bay number printed on its sign, e.g. 34")
-    ap.add_argument("--model", default="gpt-6.1-terra")
-    ap.add_argument("--effort", default="high", help="reasoning effort")
-    ap.add_argument("--detail", default="original", help="image detail: original, high, low, auto")
-    ap.add_argument("--no_sweep", action="store_true", help="use only the LiDAR scan taken with the image")
-    ap.add_argument("--pose_noise", nargs=2, type=float, default=[0.0, 0.0], metavar=("XY_M", "YAW_DEG"),
-                    help="simulated odometry error on the sweep poses")
-    ap.add_argument("--register", action="store_true", help="correct the sweep poses by ICP onto the reference scan")
-    ap.add_argument("--run", default=None)
-    a = ap.parse_args()
+def pick_bay(capture: dict, bay: str, cargo: list[CargoSpec], model: str, effort: str, detail: str,
+             out: Path) -> tuple[BayCubeQuery | None, dict]:
+    """SAM 3 masks and the VLM's pick of the bay's boundary masks in one capture's image; files go to `out`.
 
-    scene = Path(a.scene)
-    run = new_run(f"vlm_frontend_bay{a.bay}", [__file__, str(ROOT / "lidar_backend" / "clearance_check.py"),
-                                               str(ROOT / "interface" / "interface.py")], a.run)
-    out = scene_out(run, scene)
-    rgb, K, T_world_cam = load_scene(scene)
-    scans, _ = load_scans(scene, not a.no_sweep, tuple(a.pose_noise), a.register)
-    print(f"LiDAR: {len(scans)} scan(s)")
+    Returns:
+        The query (None if the VLM found none of the bay's boundaries in this image), and the selection record:
+        per field, the picked tag and its mean token log-probability, or None.
+    """
+    out.mkdir(parents=True, exist_ok=True)
+    rgb = capture["rgb"]
 
     # Steps 1-2: SAM 3 masks, named and drawn.
     parts = segment_parts(rgb)
@@ -310,13 +306,14 @@ def main():
     np.savez_compressed(out / "masks.npz", masks=np.array([p["mask"] for p in parts]),
                         tags=[p["tag"] for p in parts], classes=[p["cls"] for p in parts],
                         scores=[p["score"] for p in parts])
-    print("masks: " + ", ".join(f"{p['tag']} ({p['score']:.2f})" for p in parts))
+    print(f"[{capture['name']}] masks: " + ", ".join(f"{p['tag']} ({p['score']:.2f})" for p in parts))
 
     # Step 3: VLM picks the bay's bounding masks.
-    answer, text, logprobs, request, resp = ask_vlm(annotated, a.bay, parts, a.model, a.effort, a.detail)
+    answer, text, logprobs, request, resp = ask_vlm(annotated, bay, parts, model, effort, detail,
+                                                    other_view=not capture["reference"])
     (out / "gpt_request.json").write_text(json.dumps(request, indent=1))
     (out / "gpt_response.json").write_text(json.dumps(resp.model_dump(), indent=1, default=str))
-    print(f"{a.model} answer: {text}")
+    print(f"[{capture['name']}] {model} answer: {text}")
 
     by_tag = {p["tag"]: p for p in parts}
 
@@ -328,25 +325,59 @@ def main():
                                  vlm_logprob=field_logprob(text, logprobs, field),
                                  is_floor=by_tag[tag]["cls"] == "floor")
 
-    query = BayCubeQuery(bay_id=str(a.bay), cargo=list(STANDARD_PALLETS.values()),
-                         left_upright=boundary("left_upright"), right_upright=boundary("right_upright"),
-                         upper_bound=boundary("upper_beam"), lower_bound=boundary("lower_beam"))
+    fields = {f: boundary(f) for f in ("left_upright", "right_upright", "upper_beam", "lower_beam")}
+    selection = {f: None if m is None else {"tag": m.mask_ids, "vlm_logprob": m.vlm_logprob} for f, m in fields.items()}
+    if all(m is None for m in fields.values()):
+        return None, selection
+    query = BayCubeQuery(bay_id=str(bay), cargo=cargo,
+                         left_upright=fields["left_upright"], right_upright=fields["right_upright"],
+                         upper_bound=fields["upper_beam"], lower_bound=fields["lower_beam"])
+    return query, selection
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("scene")
+    ap.add_argument("--bay", required=True, help="bay number printed on its sign, e.g. 34")
+    ap.add_argument("--model", default="gpt-6.1-terra")
+    ap.add_argument("--effort", default="high", help="reasoning effort")
+    ap.add_argument("--detail", default="original", help="image detail: original, high, low, auto")
+    ap.add_argument("--no_sweep", action="store_true",
+                    help="use only the reference stop (its LiDAR scan and image): no other views, no sweep scans")
+    ap.add_argument("--run", default=None)
+    a = ap.parse_args()
+
+    scene = Path(a.scene)
+    run = new_run(f"vlm_frontend_bay{a.bay}", [__file__, str(ROOT / "lidar_backend"),
+                                               str(ROOT / "interface" / "interface.py")], a.run)
+    out = scene_out(run, scene)
+    captures = load_captures(scene, not a.no_sweep)
+    print(f"{len(captures)} stop(s), {sum(c['rgb'] is not None for c in captures)} with an image")
+    cargo = list(STANDARD_PALLETS.values())
+
+    # Front end, per image; stops without an image only add their scan.
+    views, selections = [], {}
+    for c in captures:
+        if c["rgb"] is None:
+            views.append(View(c["scan"]))
+            continue
+        query, selections[c["name"]] = pick_bay(c, a.bay, cargo, a.model, a.effort, a.detail, out / c["name"])
+        views.append(View(c["scan"], c["K"], c["T_world_cam"], query))
 
     # LiDAR backend.
     try:
-        verdicts = check_clearance(scans, rgb, K, T_world_cam, query)
-        backend = {"result": {k: vars(v) for k, v in verdicts.items()}}
+        cube = bay_cube(views, estimate_front_plane(views))
+        verdicts = check_clearance(views, cargo)
+        backend = {"result": {k: vars(v) for k, v in verdicts.items()},
+                   "cube": {"lo": cube.lo.tolist(), "hi": cube.hi.tolist(), "edge_source": cube.edge_source,
+                            "edge_estimates": cube.edge_estimates}}
     except (NotImplementedError, ValueError) as e:
         backend = {"error": f"{type(e).__name__}: {e}"}
-    print("backend:", backend)
+    print("backend:", backend.get("result", backend.get("error")))
 
-    fields = {"left_upright": query.left_upright, "right_upright": query.right_upright,
-              "upper_beam": query.upper_bound, "lower_beam": query.lower_bound}
     (out / "result.json").write_text(json.dumps({
-        "scene": str(scene), "bay": a.bay, "model": a.model, "cargo": [c.name for c in query.cargo],
-        "selection": {k: None if v is None else {"tag": v.mask_ids, "vlm_logprob": v.vlm_logprob}
-                      for k, v in fields.items()},
-        "backend": backend}, indent=1))
+        "scene": str(scene), "bay": a.bay, "model": a.model, "cargo": [c.name for c in cargo],
+        "selection": selections, "backend": backend}, indent=1))
     print(f"wrote {run}")
 
 

@@ -9,11 +9,8 @@ occupancy grid) once per configuration and draws, side by side:
 A configuration is <scans>:<grid>
     scans   ref    only the LiDAR scan taken with the image
             sweep  the reference scan + the stop-and-scan sweep across the bay (lidar_sweep.npz)
-    grid    2d     clearance_check.occupancy_grid_2d (project, then trace)
-            3d     clearance_check.occupancy_grid_3d (trace in voxels, then project)
+    grid    2d     clearance_check.occupancy_grid_2d (project, then ray-cast in 2D)
 Each configuration computes its own front plane and cube from its scans, as the pipeline does.
---pose_noise XY_M YAW_DEG perturbs the sweep poses (simulated odometry error, seeded by --seed); --register corrects
-them by planar ICP onto the reference scan (main.load_scans).
 The boundary masks come from either
     --masks truth           (default) the true front-face masks of the bay's uprights / beams (prompt_sweep.scene_truth),
                             which isolates the backend from front-end mistakes
@@ -49,7 +46,7 @@ RACK = ("rack_beam", "rack_upright")           # the bay's own structure, not oc
 GREY, WHITE, BLACK = "#bdbdbd", "#ffffff", "#222222"
 CROP_MARGIN_PX = 60
 IN = 0.0254
-GRIDS = {"2d": cc.occupancy_grid_2d, "3d": cc.occupancy_grid_3d}
+GRIDS = {"2d": cc.occupancy_grid_2d}
 SCANS = {"ref": "1 scan", "sweep": "sweep"}
 
 
@@ -218,12 +215,9 @@ def summarize(rows, configs) -> list[str]:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("datasets", nargs="+")
-    ap.add_argument("--configs", nargs="+", default=["ref:2d", "sweep:2d", "sweep:3d"])
+    ap.add_argument("--configs", nargs="+", default=["ref:2d", "sweep:2d"])
     ap.add_argument("--masks", choices=["truth", "vlm"], default="truth")
     ap.add_argument("--answers", type=Path, help="reliability_sweep run folder with the saved GPT picks (--masks vlm)")
-    ap.add_argument("--pose_noise", nargs=2, type=float, default=[0.0, 0.0], metavar=("XY_M", "YAW_DEG"))
-    ap.add_argument("--register", action="store_true")
-    ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no_figs", action="store_true")
     ap.add_argument("--tag", default="", help="suffix for the run folder name")
     ap.add_argument("--run")
@@ -245,18 +239,17 @@ def main():
 
     root = Path(__file__).resolve().parents[1]
     run = new_run(f"grid_viz_{a.masks}" + (f"_{a.tag}" if a.tag else ""),
-                  [__file__, root / "lidar_backend/clearance_check.py", root / "lidar_backend/scan_fusion.py",
+                  [__file__, root / "lidar_backend",
                    root / "vlm_frontend/main.py"], a.run)
-    rows, pose_log = [], []
+    rows = []
     for scene in sorted(jobs):
         sc = json.loads((scene / "scene.json").read_text())
         rgb, K, T = fe.load_scene(scene)
-        sets = {"ref": fe.load_scans(scene, sweep=False)[0]}
+        sets = {"ref": fe.load_scans(scene, sweep=False)}
         if any(c.startswith("sweep") for c in a.configs):
-            sets["sweep"], poses = fe.load_scans(scene, True, tuple(a.pose_noise), a.register, a.seed)
+            sets["sweep"] = fe.load_scans(scene, True)
             if len(sets["sweep"]) == 1:
                 sys.exit(f"{scene} has no lidar_sweep.npz")
-            pose_log.append({"dataset": scene.parent.name, "scene": scene.name, "poses": poses})
         for bay, bi, lv, query in bay_queries(scene, rgb, jobs[scene], a.masks, a.answers):
             row = {"dataset": scene.parent.name, "scene": scene.name, "bay": bay, "level": lv, "configs": {}}
             panels, last = [], None
@@ -267,9 +260,8 @@ def main():
                 try:
                     if isinstance(query, str):
                         raise ValueError(query)
-                    pts = np.concatenate([s.points for s in scans])
-                    n, off, *_ = cc.estimate_front_plane(pts, K, T, query)
-                    cube = cc.bay_cube(pts, K, T, query, n, off, np.array([s.origin for s in scans]))
+                    views = cc.one_image_views(scans, K, T, query)
+                    cube = cc.bay_cube(views, cc.estimate_front_plane(views))
                     grid = GRIDS[g_name](scans, cube)
                 except ValueError as e:
                     row["configs"][c] = {"error": str(e)}
@@ -289,23 +281,14 @@ def main():
                 f"free->free {pct(s['true_free_as']['free'], s['true_free_cells'])}"
                 for c, s in row["configs"].items() if "error" not in s), flush=True)
             if not a.no_figs:
-                noise = (f"  pose noise {a.pose_noise[0] * 100:.0f} cm / {a.pose_noise[1]:.2f} deg"
-                         + (" + ICP" if a.register else "")) if any(a.pose_noise) or a.register else ""
                 draw(scene_out(run, scene) / f"bay{bay}.png", rgb, K, T, panels, last[1], last[0],
-                     f"{scene.parent.name}/{scene.name}  bay {bay} (level {lv})  masks: {a.masks}{noise}")
+                     f"{scene.parent.name}/{scene.name}  bay {bay} (level {lv})  masks: {a.masks}")
 
-    (run / "summary.json").write_text(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}, "rows": rows,
-                                                  "poses": pose_log}, indent=1))
-    md = [f"# Occupancy grid vs ground truth (masks: {a.masks}, pose noise {a.pose_noise}, register {a.register})\n",
+    (run / "summary.json").write_text(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}, "rows": rows},
+                                                 indent=1))
+    md = [f"# Occupancy grid vs ground truth (masks: {a.masks})\n",
           "Cell outcomes are pooled over all bays. OCC precision = share of OCCUPIED cells truly occupied; FREE "
           "precision = share of FREE cells truly free. Edge errors: cube vs the true opening."]
-    if pose_log:
-        def err(key, f):
-            v = [p[key][f] for s in pose_log for p in s["poses"] if key in p]
-            return f"{np.median(np.abs(v)):.3f} / {np.max(np.abs(v)):.3f}" if v else "-"
-        md.append(f"\nSweep pose error (median / max): odometry {err('odometry_error', 'trans_m')} m, "
-                  f"{err('odometry_error', 'yaw_deg')} deg; after ICP {err('registered_error', 'trans_m')} m, "
-                  f"{err('registered_error', 'yaw_deg')} deg")
     md += summarize(rows, a.configs)
     (run / "summary.md").write_text("\n".join(md) + "\n")
     print("\n".join(md))

@@ -1,7 +1,7 @@
 """Give each experiment run its own folder under results/, so outputs are never overwritten and every number can be
 traced to the command and code that produced it.
 
-    run = new_run("surface_fscore", [__file__, "lidar_backend/surface_ransac.py"])
+    run = new_run("surface_fscore", [__file__, "lidar_backend/"])
         -> results/2026-11-21_143005_surface_fscore/  with command.txt (time, cwd, command line, md5 of the code files)
     scene_out(run, "blender_scenes/pallet_multi_scenes/scene_002")
         -> results/2026-11-21_143005_surface_fscore/pallet_multi_scenes/scene_002/  (created) for per-scene outputs
@@ -16,13 +16,16 @@ DATASET_DIRS = [RESULTS.parent, RESULTS.parent / "blender_scenes", RESULTS.paren
 
 
 def new_run(name, code_files=(), run=None):
-    """Create the run folder (or use `run` if given, e.g. from --run) and write command.txt. Returns its path."""
+    """Create the run folder (or use `run` if given, e.g. from --run) and write command.txt. Returns its path.
+
+    code_files: the code the run depends on; a folder stands for every .py file in it (e.g. lidar_backend/)."""
     run = Path(run) if run else RESULTS / f"{time.strftime('%Y-%m-%d_%H%M%S')}_{name}"
     run.mkdir(parents=True, exist_ok=True)
     lines = [f"time:    {time.strftime('%Y-%m-%d %H:%M:%S')}", f"cwd:     {os.getcwd()}",
              f"command: {Path(sys.executable).name} {' '.join(sys.argv)}", "code (md5):"]
-    for f in code_files:
-        f = Path(f).resolve()
+    files = [Path(f).resolve() for f in code_files]
+    files = [p for f in files for p in (sorted(f.glob("*.py")) if f.is_dir() else [f])]
+    for f in files:
         lines.append(f"  {hashlib.md5(f.read_bytes()).hexdigest()}  {f.relative_to(RESULTS.parent)}")
     (run / "command.txt").write_text("\n".join(lines) + "\n")
     print(f"run folder: {run}")

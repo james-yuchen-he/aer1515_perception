@@ -1,12 +1,11 @@
 """Drive the robot through a fire-code rack scene with the keyboard and run the whole clearance pipeline on demand:
-press P and the robot takes a LiDAR keyframe and a camera image, registers the keyframe onto its local map
-(scan-to-map planar ICP), segments the rack with SAM 3, asks GPT which masks bound the queried bay, estimates the 3D
-bay box from the masks and the fused LiDAR keyframes, and builds the bay's occupancy grid. Every step is shown in
-the sim window as it completes.
+press P and the robot takes a LiDAR keyframe and a camera image, adds the keyframe to its map at the robot's true
+pose, segments the rack with SAM 3, asks GPT which masks bound the queried bay, estimates the 3D bay box from the
+masks and the fused LiDAR keyframes, and builds the bay's occupancy grid. Every step is shown in the sim window as it
+completes. For the demo video; the evaluation numbers come from the dataset scenes (vlm_frontend/).
 
     cd isaac_sim && env/bin/python teleop_rack.py                       # scene 0 of the 60 deg sweep dataset
     cd isaac_sim && env/bin/python teleop_rack.py --dataset ../isaac_sim_scenes/firecode_rack_scenes_hard_25_sweep --scene 3
-    cd isaac_sim && env/bin/python teleop_rack.py --odom_noise 0.05 1.0 --odom_drift 1.0      # worse odometry
     cd isaac_sim && env/bin/python teleop_rack.py --autodrive 0,0,30 P 0,0,40 0.5,0,2 P 0,0,40
                                                 # scripted drive instead of the keyboard ("P" = press P; a
                                                 # viewport capture after every segment), then save and quit
@@ -21,44 +20,37 @@ Keys (click the viewport first so the app window has keyboard focus)
     A / D  or  Left / Right     turn left / right
     [ / ]                       previous / next bay to ask about (its sign number goes into the GPT prompt)
     P                           run the pipeline (waits until the robot has stood still for two LiDAR scans)
-    R                           registration on / off (off: keyframes are fused at their odometry pose)
-    K                           odometry kick: a 10 cm / 2 deg jump in odometry (wheel slip), for ICP to correct
     L                           live scan on / off
     V                           viewport: chase camera / free camera
     Esc                         save the session and quit (closing the window also saves)
 
 The pipeline, per P press (one keyframe each; the map and the 3D steps use all keyframes so far)
   0. Keyframe: a LiDAR scan from a standstill and the robot camera's image (1280 x 960, 90 deg, the dataset
-     camera's mount). The first keyframe defines the map frame and is anchored to the world (like the dataset's
-     reference scan); every later one starts from the previous keyframe's registered pose plus the odometry step
-     and is refined by planar ICP against the map (all keyframes, thinned, within ICP range).
+     camera's mount), placed in the map (= world) frame at the robot's true pose: no odometry error, no
+     registration, like the dataset's views.
   1. SAM 3: upright and beam masks, named U<k> / B<k> and drawn (vlm_frontend/main.py segment_parts, annotate).
   2. GPT: the annotated image and the prompt for the selected bay; the answer names the left / right upright and
      the upper / lower beam masks (main.py ask_vlm).
   3. 3D bay box: front plane and bay cube from the picked masks and the fused keyframes, with the camera at its
-     registered pose (clearance_check.estimate_front_plane, bay_cube); errors against the true opening.
-  4. Occupancy grid: clearance_check.occupancy_grid_3d over all keyframes, next to the truth on the same cells
+     true pose (clearance_check.estimate_front_plane, bay_cube); errors against the true opening.
+  4. Occupancy grid: clearance_check.occupancy_grid_2d over all keyframes, next to the truth on the same cells
      (a cell is occupied if a load, pallet or sign overlaps its column inside the cube).
-Odometry: kinematic driving (no physics); odometry integrates the same motion with noise: per metre driven,
-Gaussian x / y error of --odom_noise[0] m and yaw error of --odom_noise[1] deg (both grow with the square root of
-the distance), a systematic yaw drift of --odom_drift deg per metre, and a little yaw error per degree turned.
+Driving is kinematic (no physics).
 
 Viewport (Isaac debug draw: overlays, the sensors do not see them)
-    map points coloured by height (blue low, yellow high; floor left out); each new keyframe for 3 s at its odometry
-    prior (red) and after ICP (green); the live scan (white, at the current estimated pose); keyframe paths: true
-    (blue), odometry only (red), registered (green); the estimated bay box (yellow), the true opening (white), and
-    the occupancy grid on the box floor (light blue FREE, magenta OCCUPIED).
+    map points coloured by height (blue low, yellow high; floor left out); the live scan (white); the robot's path
+    through its keyframes (blue); the estimated bay box (yellow), the true opening (white), and the occupancy grid
+    on the box floor (light blue FREE, magenta OCCUPIED).
 Window "Pipeline": status, then one section per step (SAM 3 masks; GPT prompt, answer and picked masks; 3D box
-projected into the image with its errors; occupancy grid next to the truth), and the floor map with the paths.
+projected into the image with its errors; occupancy grid next to the truth).
 
 Output: results/<ts>_teleop/ with the generated scene (<dataset>/scene_NNN/), pipeline_NN/ per P press (rgb.png,
 annotated.png, masks.npz, gpt_request.json, gpt_response.json, picks.png, box.png, grid.png, grid.npy,
-result.json), teleop_session.npz (keyframe scans in their LiDAR frames, true / odometry / prior / registered poses),
-teleop_session.json (per keyframe ICP stats and pose errors, per run results), teleop_map.png,
-frontend_server.log.
+result.json), teleop_session.npz (keyframe scans in their LiDAR frames and their poses), teleop_session.json
+(per run results), frontend_server.log.
 """
 import argparse, json, os, queue, shlex, socket, subprocess, sys, threading, time, traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -68,25 +60,18 @@ PROJECT = HERE.parent
 sys.path[:0] = [str(PROJECT), str(PROJECT / "lidar_backend")]
 import clearance_check as cc                                         # noqa: E402
 from interface.interface import BayCubeQuery, FrontBoundaryMask      # noqa: E402
-from scan_fusion import ICP_RANGE, LidarScan, PlanarICP, apply, voxel_thin  # noqa: E402
+from scan_fusion import LidarScan, apply                            # noqa: E402
 
 MAP_VOXEL = 0.05            # m: map points (one per voxel)
-ICP_REF_VOXEL = 0.08        # m: the ICP reference is the map near the robot thinned to this (the map gets denser with
-                            # every keyframe, and the reference normals are recomputed for each one)
 DRAW_VOXEL = 0.12           # m: map points drawn in the viewport
 DRAW_MAX = 60_000           # most map points drawn (redrawing them costs ~2 us each)
 FLOOR_Z = 0.08              # m: map points below this are floor (not drawn)
 ROBOT_R, ROBOT_DZ = 0.65, -0.2   # LiDAR returns within ROBOT_R horizontally and ROBOT_DZ below the sensor: own body
-OCC_CELL, OCC_SIZE = 0.10, 60.0  # m: floor map cell and side
-OBST_Z = (0.10, 2.0)        # m: returns in this height band are floor-map obstacles
-L_HIT, L_FREE, L_MIN, L_MAX = 0.85, -0.4, -2.0, 3.5
-ROT_NOISE = 0.1             # deg of odometry yaw error per sqrt(deg) turned
-KICK = (0.10, 2.0)          # m, deg
-FLASH_S = 3.0               # s: a new keyframe is shown at its odometry prior and registered pose this long
+SAM_IMAGE_PX = 720          # px: height of the SAM 3 and GPT-pick images in the window (one per row)
 CAM_SETTLE_FRAMES = 30      # renders after re-enabling the robot camera before its image is read
 IN = 0.0254
 GREY, WHITE, BLACK = (189, 189, 189), (255, 255, 255), (34, 34, 34)
-C_TRUE, C_ODOM, C_REG = (40, 110, 255), (230, 50, 50), (30, 170, 60)
+C_PATH = (40, 110, 255)
 PICK_COLOURS = {"left_upright": (230, 40, 40), "right_upright": (40, 110, 255), "upper_beam": (255, 200, 0),
                 "lower_beam": (40, 200, 80)}
 FIELDS = tuple(PICK_COLOURS)
@@ -94,7 +79,7 @@ GEN_DROP = {"--n": 1, "--start": 1, "--out": 1, "--scene": 1, "--sweep": 0, "--s
             "--sweep_dist": 1, "--live": 1}
 
 
-# ---------------------------------------------------------------- poses and odometry
+# ---------------------------------------------------------------- poses
 def yaw_T(x: float, y: float, yaw: float, z: float = 0.0) -> np.ndarray:
     c, s = np.cos(yaw), np.sin(yaw)
     T = np.eye(4)
@@ -103,36 +88,10 @@ def yaw_T(x: float, y: float, yaw: float, z: float = 0.0) -> np.ndarray:
     return T
 
 
-def yaw_of(T: np.ndarray) -> float:
-    return float(np.arctan2(T[1, 0], T[0, 0]))
-
-
-def pose_error(T: np.ndarray, T_true: np.ndarray) -> tuple[float, float]:
-    """(horizontal position error in m, yaw error in deg)."""
-    dyaw = (yaw_of(T) - yaw_of(T_true) + np.pi) % (2 * np.pi) - np.pi
-    return float(np.linalg.norm(T[:2, 3] - T_true[:2, 3])), float(np.degrees(dyaw))
-
-
-class Odometry:
-    """Planar wheel odometry: integrates commanded body motion (forward distance, yaw) with noise."""
-
-    def __init__(self, pose, noise_xy, noise_yaw_deg, drift_deg_per_m, rng):
-        self.pose = np.array(pose, float)
-        self.a, self.b, self.drift, self.rng = noise_xy, noise_yaw_deg, drift_deg_per_m, rng
-
-    @staticmethod
-    def integrate(pose, fwd, lat, dyaw):
-        mid = pose[2] + dyaw / 2
-        return pose + [fwd * np.cos(mid) - lat * np.sin(mid), fwd * np.sin(mid) + lat * np.cos(mid), dyaw]
-
-    def step(self, fwd: float, dyaw: float):
-        d, r = self.rng.normal(0.0, 1.0, 4), np.sqrt(abs(fwd))
-        noisy_yaw = dyaw + np.radians(self.b * r * d[2] + self.drift * abs(fwd)
-                                      + ROT_NOISE * np.sqrt(abs(np.degrees(dyaw))) * d[3])
-        self.pose = self.integrate(self.pose, fwd + self.a * r * d[0], self.a * r * d[1], noisy_yaw)
-
-    def kick(self):
-        self.pose = self.integrate(self.pose, 0.0, KICK[0], np.radians(KICK[1]))
+def drive(pose: np.ndarray, fwd: float, dyaw: float) -> np.ndarray:
+    """Planar base pose (x, y, yaw) after driving fwd metres while turning dyaw radians."""
+    mid = pose[2] + dyaw / 2
+    return pose + [fwd * np.cos(mid), fwd * np.sin(mid), dyaw]
 
 
 # ---------------------------------------------------------------- bay openings and truth
@@ -199,53 +158,37 @@ def voxel_keys(p: np.ndarray, size: float) -> np.ndarray:
     return (i[:, 0] << 42) | (i[:, 1] << 21) | i[:, 2]
 
 
+def voxel_thin(p: np.ndarray, size: float) -> np.ndarray:
+    """One point per voxel of the given size (the first one)."""
+    _, first = np.unique(voxel_keys(p, size), return_index=True)
+    return p[np.sort(first)]
+
+
 @dataclass
 class Keyframe:
     points: np.ndarray          # (N, 3) float32, LiDAR frame
-    T_true: np.ndarray
-    T_odom: np.ndarray
-    T_prior: np.ndarray
-    T_reg: np.ndarray
-    registered: bool
-    icp: dict = field(default_factory=dict)
+    T: np.ndarray               # (4, 4) true LiDAR pose in the map (= world) frame
     sec: float = 0.0
 
 
 class Mapper:
-    """Keyframes -> registered map and floor map. Pure numpy (runs in the pipeline thread)."""
+    """Keyframes -> map, at the keyframes' true poses. Pure numpy (runs in the pipeline thread)."""
 
-    def __init__(self, center_xy):
+    def __init__(self):
         self.keyframes: list[Keyframe] = []
         self.map_keys = np.empty(0, np.int64)
         self.map_pts = np.empty((0, 3), np.float32)
-        n = int(OCC_SIZE / OCC_CELL)
-        self.logodds = np.zeros((n, n), np.float32)
-        self.occ_origin = np.asarray(center_xy, float) - OCC_SIZE / 2
 
-    def prior(self, T_odom: np.ndarray) -> np.ndarray:
-        k = self.keyframes[-1]
-        return k.T_reg @ np.linalg.inv(k.T_odom) @ T_odom
-
-    def add(self, points, T_true, T_odom, register: bool) -> Keyframe:
+    def add(self, points, T) -> Keyframe:
         t0 = time.time()
-        icp = {}
-        if not self.keyframes:                                       # the map frame: anchored to the world
-            T_prior = T_reg = T_true.copy()
-        else:
-            T_prior = T_reg = self.prior(T_odom)
-            near = np.linalg.norm(self.map_pts[:, :2] - T_prior[:2, 3], axis=1) < ICP_RANGE + 1.0
-            if register and near.sum() >= 200:
-                T_reg, icp = PlanarICP(voxel_thin(self.map_pts[near], ICP_REF_VOXEL)).register(points, T_prior)
-                icp["correction_m"], icp["correction_deg"] = pose_error(T_reg, T_prior)
-        world = apply(T_reg, points).astype(np.float32)
+        world = apply(T, points).astype(np.float32)
         self._add_map(world)
-        self._add_floor(world, T_reg[:3, 3])
-        kf = Keyframe(points, T_true, T_odom, T_prior, T_reg, bool(icp), icp, time.time() - t0)
+        kf = Keyframe(points, T, time.time() - t0)
         self.keyframes.append(kf)
         return kf
 
     def scans(self) -> list[LidarScan]:
-        return [LidarScan(apply(k.T_reg, k.points), k.T_reg[:3, 3]) for k in self.keyframes]
+        return [LidarScan(apply(k.T, k.points), k.T[:3, 3]) for k in self.keyframes]
 
     def _add_map(self, world):
         k, first = np.unique(voxel_keys(world, MAP_VOXEL), return_index=True)
@@ -253,42 +196,14 @@ class Mapper:
         self.map_keys = np.concatenate([self.map_keys, k[new]])
         self.map_pts = np.concatenate([self.map_pts, world[first[new]]])
 
-    def _add_floor(self, world, origin):
-        p = voxel_thin(world[world[:, 2] < OBST_Z[1]], MAP_VOXEL)
-        n = self.logodds.shape[0]
-        cell = lambda xy: np.floor((xy - self.occ_origin) / OCC_CELL).astype(int)      # noqa: E731
-        d = p[:, :2] - origin[:2]
-        length = np.linalg.norm(d, axis=1)
-        ns = np.maximum(np.ceil((length - OCC_CELL) / (OCC_CELL / 2)).astype(int), 0)
-        ray = np.repeat(np.arange(len(p)), ns)
-        k = np.arange(ns.sum()) - np.repeat(np.cumsum(ns) - ns, ns)
-        s = (k + 0.5) * (OCC_CELL / 2) / np.maximum(length[ray], 1e-9)
-        free = cell(origin[:2] + s[:, None] * d[ray])
-        hit = cell(p[p[:, 2] > OBST_Z[0], :2])
-
-        def flat(ij):
-            ij = ij[((ij >= 0) & (ij < n)).all(1)]
-            return np.unique(ij[:, 0] * n + ij[:, 1])
-        hit_f = flat(hit)
-        free_f = np.setdiff1d(flat(free), hit_f)
-        lo = self.logodds.reshape(-1)
-        lo[free_f] += L_FREE
-        lo[hit_f] += L_HIT
-        np.clip(lo, L_MIN, L_MAX, out=lo)
-
     def snapshot(self) -> dict:
         """What the GUI draws of the map, as independent copies."""
         kfs = self.keyframes
         m = voxel_thin(self.map_pts[self.map_pts[:, 2] > FLOOR_Z], DRAW_VOXEL)
         if len(m) > DRAW_MAX:
             m = m[np.random.default_rng(0).choice(len(m), DRAW_MAX, replace=False)]
-        last = kfs[-1]
-        thin = voxel_thin(last.points, DRAW_VOXEL)
-        thin = thin[apply(last.T_reg, thin)[:, 2] > FLOOR_Z]
-        return dict(n=len(kfs), T_true=np.stack([k.T_true for k in kfs]), T_odom=np.stack([k.T_odom for k in kfs]),
-                    T_reg=np.stack([k.T_reg for k in kfs]), last=last,
-                    last_prior=apply(last.T_prior, thin), last_reg=apply(last.T_reg, thin),
-                    map_draw=m, logodds=self.logodds.copy(), map_points=len(self.map_pts))
+        return dict(n=len(kfs), T=np.stack([k.T for k in kfs]), map_draw=m,
+                    map_points=len(self.map_pts))
 
 
 # ---------------------------------------------------------------- front-end client (SAM 3 + GPT server)
@@ -440,54 +355,6 @@ def bay_panel(grid, truth, cube, scale=2) -> np.ndarray:
     return rgba(img)
 
 
-def draw_path(img, px, color, width=1):
-    """Polyline (N, 2) of (col, row) pixels."""
-    h, w = img.shape[:2]
-    for p0, p1 in zip(px[:-1], px[1:]):
-        n = int(np.ceil(np.abs(p1 - p0).max() * 2)) + 1
-        q = p0 + np.linspace(0, 1, n)[:, None] * (p1 - p0)
-        for dc in range(-(width // 2), width - width // 2):
-            for dr in range(-(width // 2), width - width // 2):
-                c, r = np.round(q[:, 0]).astype(int) + dc, np.round(q[:, 1]).astype(int) + dr
-                ok = (c >= 0) & (c < w) & (r >= 0) & (r < h)
-                img[r[ok], c[ok]] = color
-
-
-def map_panel(logodds, origin, paths, markers, segment=None, max_px=(720, 520)) -> np.ndarray:
-    """Floor map, x to the right and y up. paths: [(xy (N, 2), rgb)]; markers: [(xy, yaw, rgb)]; segment: (2, 2) xy."""
-    known = np.abs(logodds) > 1e-3
-    for xy, _ in paths:                                              # keep the paths in view
-        ij = np.floor((np.asarray(xy) - origin) / OCC_CELL).astype(int)
-        ij = ij[((ij >= 0) & (ij < logodds.shape[0])).all(1)]
-        known[ij[:, 0], ij[:, 1]] = True
-    i, j = np.nonzero(known)
-    if len(i) == 0:
-        i, j = np.array([0, logodds.shape[0] - 1]), np.array([0, logodds.shape[1] - 1])
-    i0, i1 = max(i.min() - 10, 0), min(i.max() + 11, logodds.shape[0])
-    j0, j1 = max(j.min() - 10, 0), min(j.max() + 11, logodds.shape[1])
-    sub = logodds[i0:i1, j0:j1].T[::-1]                              # rows: y descending; cols: x
-    g = np.where(sub < 0, 189 + (255 - 189) * np.minimum(-sub / 2, 1), 189 - (189 - 34) * np.minimum(sub / 2, 1))
-    img = np.repeat(g[..., None], 3, 2).astype(np.uint8)
-    scale = min(max_px[0] / img.shape[1], max_px[1] / img.shape[0])
-    img = img[(np.arange(int(img.shape[0] * scale)) / scale).astype(int)][:, (np.arange(int(img.shape[1] * scale)) / scale).astype(int)]
-    x0, y1 = origin[0] + i0 * OCC_CELL, origin[1] + j1 * OCC_CELL
-
-    def px(xy):
-        xy = np.atleast_2d(xy)
-        return np.stack([(xy[:, 0] - x0) / OCC_CELL * scale, (y1 - xy[:, 1]) / OCC_CELL * scale], 1)
-    if segment is not None:
-        draw_path(img, px(segment), (255, 150, 0), 4)
-    for xy, color in paths:
-        if len(xy) > 1:
-            draw_path(img, px(xy), color, 2)
-        for q in px(xy):
-            draw_path(img, np.array([q - 2, q + 2]), color, 3)
-    for xy, yaw, color in markers:
-        tip = np.asarray(xy) + 0.6 * np.array([np.cos(yaw), np.sin(yaw)])
-        draw_path(img, px(np.stack([xy, tip])), color, 3)
-    return rgba(img)
-
-
 # ---------------------------------------------------------------- the pipeline (worker thread)
 class PipelineThread(threading.Thread):
     """Runs one pipeline per job (P press) and publishes every step's result in `state` as it completes."""
@@ -516,7 +383,7 @@ class PipelineThread(threading.Thread):
                 self.publish(step="failed", error=err.strip().splitlines()[-1])
             self.busy = False
 
-    def pipeline(self, points, T_true, T_odom, register, rgb, T_lidar_cam, sel):
+    def pipeline(self, points, T_true, rgb, T_lidar_cam, sel):
         from PIL import Image
         n = len(self.runs)
         o = self.openings[sel]
@@ -525,14 +392,13 @@ class PipelineThread(threading.Thread):
         Image.fromarray(rgb).save(out / "rgb.png")
         res = dict(run=n, bay=o["number"], opening=o["name"])
         self.runs.append(res)
-        self.publish(step="0. keyframe: registering the scan", run=n, bay=o["number"], opening=sel, rgb=rgb,
+        self.publish(step="0. keyframe: adding the scan to the map", run=n, bay=o["number"], opening=sel, rgb=rgb,
                      sam=None, gpt=None, picks=None, box=None, grid=None, error=None, t_step=time.time())
 
         # 0. keyframe
-        kf = self.mapper.add(points, T_true, T_odom, register)
-        T_cam = kf.T_reg @ T_lidar_cam                               # camera pose in the map frame
-        res["keyframe"] = dict(index=len(self.mapper.keyframes) - 1, icp=kf.icp, sec=round(kf.sec, 2),
-                               registered_error=pose_error(kf.T_reg, kf.T_true))
+        kf = self.mapper.add(points, T_true)
+        T_cam = kf.T @ T_lidar_cam                                   # camera pose in the map frame
+        res["keyframe"] = dict(index=len(self.mapper.keyframes) - 1, sec=round(kf.sec, 2))
         self.publish(map=self.mapper.snapshot(), step="1. SAM 3: segmenting uprights and beams", t_step=time.time())
 
         # 1-2. SAM 3 and GPT
@@ -577,11 +443,12 @@ class PipelineThread(threading.Thread):
         query = BayCubeQuery(o["number"], [], boundary("left_upright"), boundary("right_upright"),
                              boundary("upper_beam"), boundary("lower_beam"))
         scans = self.mapper.scans()
-        pts = np.concatenate([s.points for s in scans])
+        views = cc.one_image_views(scans, self.K, T_cam, query, image_scan=len(scans) - 1)  # image: newest keyframe
         t0 = time.time()
         try:
-            nrm, off, count, _ = cc.estimate_front_plane(pts, self.K, T_cam, query)
-            cube = cc.bay_cube(pts, self.K, T_cam, query, nrm, off, np.array([s.origin for s in scans]))
+            plane = cc.estimate_front_plane(views)
+            count = plane.inlier_count
+            cube = cc.bay_cube(views, plane)
         except ValueError as e:
             res["error"] = f"3D box: {e}"
             self.publish(box=dict(error=str(e)), step="stopped", error=res["error"])
@@ -598,7 +465,7 @@ class PipelineThread(threading.Thread):
 
         # 4. occupancy grid
         t0 = time.time()
-        grid = cc.occupancy_grid_3d(scans, cube)
+        grid = cc.occupancy_grid_2d(scans, cube)
         truth = truth_grid(self.objects, cube)
         s = grid_scores(grid, truth)
         panel = bay_panel(grid, truth, cube)
@@ -623,7 +490,6 @@ def run(opts, *, app, stage, robot, lidar, lidar_sensor, T_world_lidar, robot_xy
     import omni.appwindow
     import omni.kit.app
     import omni.ui as ui
-    from PIL import Image
     from pxr import Gf, UsdGeom
     from isaacsim.sensors.experimental.rtx import parse_generic_model_output_data
     omni.kit.app.get_app().get_extension_manager().set_extension_enabled_immediate("isaacsim.util.debug_draw", True)
@@ -636,8 +502,6 @@ def run(opts, *, app, stage, robot, lidar, lidar_sensor, T_world_lidar, robot_xy
     T_base0 = yaw_T(robot_xy[0], robot_xy[1], np.radians(robot_yaw_deg))
     T_bl = np.linalg.inv(T_base0) @ np.asarray(T_world_lidar)       # base -> LiDAR frame (the scans' frame)
     true = np.array([robot_xy[0], robot_xy[1], np.radians(robot_yaw_deg)])
-    rng = np.random.default_rng(opts["seed"])
-    odo = Odometry(true, *opts["odom_noise"], opts["odom_drift"], rng)
     lidar_T = lambda pose: yaw_T(*pose) @ T_bl                       # noqa: E731
 
     def place(pose):
@@ -664,7 +528,7 @@ def run(opts, *, app, stage, robot, lidar, lidar_sensor, T_world_lidar, robot_xy
     openings = openings_of(scene, face_x)
     asked = scene["asked_levels"][0]
     sel = next(k for k, o in enumerate(openings) if (o["bay"], o["level"]) == tuple(asked))
-    mapper = Mapper(true[:2])
+    mapper = Mapper()
     frontend = FrontendClient(Path(opts["frontend_port_file"])) if opts.get("frontend_port_file") else None
     if frontend is None:
         class _Off:
@@ -713,9 +577,9 @@ def run(opts, *, app, stage, robot, lidar, lidar_sensor, T_world_lidar, robot_xy
     if chase_on:
         viewport.camera_path = "/World/ChaseCam"
 
-    # window: status, one section per pipeline step, the floor map
+    # window: status, one section per pipeline step
     win = ui.Window("Pipeline", width=900, height=1200)
-    prov = {k: ui.ByteImageProvider() for k in ("sam", "picks", "box", "grid", "map")}
+    prov = {k: ui.ByteImageProvider() for k in ("sam", "picks", "box", "grid")}
     lbl = {}
 
     def image(key, h):
@@ -731,12 +595,10 @@ def run(opts, *, app, stage, robot, lidar, lidar_sensor, T_world_lidar, robot_xy
                 text("query", style={"font_size": 18, "color": 0xFF00D7FF})
                 with ui.CollapsableFrame("1. SAM 3 masks  |  2. GPT picks", height=0):
                     with ui.VStack(spacing=4, height=0):
-                        with ui.HStack(spacing=6, height=0):
-                            image("sam", 330)
-                            image("picks", 330)
-                        with ui.HStack(spacing=6, height=0):
-                            text("sam")
-                            text("picks")
+                        image("sam", SAM_IMAGE_PX)
+                        text("sam")
+                        image("picks", SAM_IMAGE_PX)
+                        text("picks")
                 with ui.CollapsableFrame("2. GPT prompt and answer", height=0):
                     with ui.VStack(spacing=4, height=0):
                         text("gpt_prompt", style={"color": 0xFFBBBBBB})
@@ -751,11 +613,8 @@ def run(opts, *, app, stage, robot, lidar, lidar_sensor, T_world_lidar, robot_xy
                     with ui.VStack(spacing=4, height=0):
                         image("grid", 240)
                         text("grid")
-                with ui.CollapsableFrame("LiDAR floor map (x right, y up; paths: true blue, odometry only red, "
-                                         "registered green)", height=0):
-                    image("map", 420)
                 ui.Label("W/S or Up/Down drive (Shift 3x), A/D or Left/Right turn, [ ] bay to ask about, P run the "
-                         "pipeline, R registration, K odometry kick, L live scan, V camera, Esc save and quit. "
+                         "pipeline, L live scan, V camera, Esc save and quit. "
                          "Click the viewport first for keyboard focus.", word_wrap=True, height=0)
     app_window = omni.appwindow.get_default_app_window()
     if hasattr(app_window, "maximize_window"):
@@ -788,16 +647,13 @@ def run(opts, *, app, stage, robot, lidar, lidar_sensor, T_world_lidar, robot_xy
             m = snap["map_draw"]
             ci = np.clip((m[:, 2] / 4.0 * 255).astype(int), 0, 255)
             lists = [(as_tuples(m), [(*heights[c], 0.9) for c in ci], [3.0] * len(m))]
-            for pts, c in ((snap["last_prior"], (1.0, 0.15, 0.15, 1.0)), (snap["last_reg"], (0.1, 1.0, 0.25, 1.0))):
-                lists.append((as_tuples(pts), [c] * len(pts), [5.0] * len(pts)))
             cache.update(snap=snap, lists=lists)
         return cache["lists"]
 
-    def draw_points(snap, grid, live, flash):
-        """flash: also the newest keyframe at its odometry prior (red) and registered pose (green)."""
+    def draw_points(snap, grid, live):
         draw.clear_points()
         if snap is not None:
-            for args_ in map_lists(snap)[:3 if flash else 1]:
+            for args_ in map_lists(snap):
                 draw.draw_points(*args_)
         if grid is not None:
             g, cube = grid["grid"][::2, ::2], grid["cube"]
@@ -810,7 +666,7 @@ def run(opts, *, app, stage, robot, lidar, lidar_sensor, T_world_lidar, robot_xy
         if live is not None and len(live):
             draw.draw_points(as_tuples(live), [(1.0, 1.0, 1.0, 1.0)] * len(live), [3.0] * len(live))
 
-    def draw_lines(snap, box, T_est, T_odom_now, T_true_now):
+    def draw_lines(snap, box, T_now):
         draw.clear_lines()
         starts, ends, colors, widths = [], [], [], []
 
@@ -818,11 +674,10 @@ def run(opts, *, app, stage, robot, lidar, lidar_sensor, T_world_lidar, robot_xy
             starts.append(tuple(map(float, a))); ends.append(tuple(map(float, b))); colors.append(c); widths.append(w)
         z = 0.05
         if snap is not None:
-            for key, now, c in (("T_true", T_true_now, C_TRUE), ("T_odom", T_odom_now, C_ODOM), ("T_reg", T_est, C_REG)):
-                P = np.vstack([snap[key][:, :3, 3], now[:3, 3]]).astype(float)
-                P[:, 2] = z
-                for a, b in zip(P[:-1], P[1:]):
-                    seg(a, b, (*(np.array(c) / 255), 1.0), 3.0)
+            P = np.vstack([snap["T"][:, :3, 3], T_now[:3, 3]]).astype(float)
+            P[:, 2] = z
+            for a, b in zip(P[:-1], P[1:]):
+                seg(a, b, (*(np.array(C_PATH) / 255), 1.0), 3.0)
         if box is not None and "cube" in box:
             C, edges, front = cube_edges(box["cube"])
             for a, b in edges:
@@ -832,8 +687,8 @@ def run(opts, *, app, stage, robot, lidar, lidar_sensor, T_world_lidar, robot_xy
             F = to_world(o["cube"], np.array([ya, yb, yb, ya]), 0.0, np.array([o["support_z"]] * 2 + [o["top_z"]] * 2))
             for a in range(4):
                 seg(F[a], F[(a + 1) % 4], (1.0, 1.0, 1.0, 1.0), 2.0)
-        tip = T_est[:3, 3] + 0.8 * T_est[:3, 0]
-        seg([*T_est[:2, 3], z + 0.02], [*tip[:2], z + 0.02], (*(np.array(C_REG) / 255), 1.0), 6.0)
+        tip = T_now[:3, 3] + 0.8 * T_now[:3, 0]
+        seg([*T_now[:2, 3], z + 0.02], [*tip[:2], z + 0.02], (*(np.array(C_PATH) / 255), 1.0), 6.0)
         draw.draw_lines(starts, ends, colors, widths)
 
     # LiDAR polling
@@ -901,11 +756,11 @@ def run(opts, *, app, stage, robot, lidar, lidar_sensor, T_world_lidar, robot_xy
             else:
                 lbl["grid"].text = ""
 
-    register, live_on = not opts["no_register"], True
+    live_on = True
     still, moved_since_scan, p_pending = 0, False, False
     vmax, wmax = opts["speed"][0], np.radians(opts["speed"][1])
-    snap, snap_drawn, live, live_t, live_drawn, last_ui, last_map = None, None, None, 0.0, 0.0, 0.0, 0.0
-    snap_t, flash_drawn, grid_drawn, state, shown, note = -1e9, False, None, worker.state, {}, ""
+    snap, snap_drawn, live, live_t, live_drawn, last_ui = None, None, None, 0.0, 0.0, 0.0
+    grid_drawn, state, shown, note = None, worker.state, {}, ""
     t_prev, quit_ = time.time(), False
     script, t_script, seg_k, p_done = opts.get("autodrive"), None, 0, set()
     cam_updates(False)
@@ -945,10 +800,6 @@ def run(opts, *, app, stage, robot, lidar, lidar_sensor, T_world_lidar, robot_xy
                     p_pending, still, note = True, 0, ""
             elif key in (KI.LEFT_BRACKET, KI.RIGHT_BRACKET):
                 sel = (sel + (1 if key == KI.RIGHT_BRACKET else -1)) % len(openings)
-            elif key == KI.R:
-                register = not register
-            elif key == KI.K:
-                odo.kick()
             elif key == KI.L:
                 live_on, live = not live_on, None
                 snap_drawn = None
@@ -958,23 +809,17 @@ def run(opts, *, app, stage, robot, lidar, lidar_sensor, T_world_lidar, robot_xy
         pressed.clear()
 
         if v or w:
-            true = Odometry.integrate(true, v * dt, 0.0, w * dt)
-            odo.step(v * dt, w * dt)
+            true = drive(true, v * dt, w * dt)
             place(true)
             moved_since_scan, still = True, 0
         if chase_on:
             place_chase(true)
         app.update()
 
-        T_true_now, T_odom_now = lidar_T(true), lidar_T(odo.pose)
+        T_now = lidar_T(true)
         state = worker.state
-        if state.get("map") is not None and state["map"] is not snap:
-            snap, snap_t = state["map"], now
-        if snap is not None:
-            k_ = snap["last"]
-            T_est = k_.T_reg @ np.linalg.inv(k_.T_odom) @ T_odom_now
-        else:
-            T_est = T_odom_now
+        if state.get("map") is not None:
+            snap = state["map"]
 
         pts = poll_scan()
         if pts is not None:
@@ -984,37 +829,22 @@ def run(opts, *, app, stage, robot, lidar, lidar_sensor, T_world_lidar, robot_xy
                 p_pending = False
                 rgb, T_cam_true = capture_rgb(true)
                 snap_drawn, last_ui = None, 0.0                       # redraw the overlays
-                worker.jobs.put(dict(points=pts, T_true=T_true_now, T_odom=T_odom_now, register=register, rgb=rgb,
-                                     T_lidar_cam=np.linalg.inv(T_true_now) @ T_cam_true, sel=sel))
+                worker.jobs.put(dict(points=pts, T_true=T_now, rgb=rgb, T_lidar_cam=np.linalg.inv(T_now) @ T_cam_true,
+                                     sel=sel))
             if live_on and now - live_t > 1.0:
-                live, live_t = apply(T_est, voxel_thin(pts, DRAW_VOXEL)), now
+                live, live_t = apply(T_now, voxel_thin(pts, DRAW_VOXEL)), now
 
         show_state(state, shown)
-        flash = snap is not None and now - snap_t < FLASH_S
         grid = state.get("grid")
-        if snap is not snap_drawn or (live is not None and live_t > live_drawn) or flash != flash_drawn \
-                or grid is not grid_drawn:
-            draw_points(snap, grid, live if live_on else None, flash)
-            snap_drawn, live_drawn, flash_drawn, grid_drawn = snap, live_t, flash, grid
+        if snap is not snap_drawn or (live is not None and live_t > live_drawn) or grid is not grid_drawn:
+            draw_points(snap, grid, live if live_on else None)
+            snap_drawn, live_drawn, grid_drawn = snap, live_t, grid
         if now - last_ui > 0.25:
             last_ui = now
-            draw_lines(snap, state.get("box"), T_est, T_odom_now, T_true_now)
-            e_odo, e_est = pose_error(T_odom_now, T_true_now), pose_error(T_est, T_true_now)
-            lines = [f"Keyframes {snap['n'] if snap else 0}  |  registration {'ON' if register else 'OFF'}  |  map "
-                     f"{snap['map_points'] if snap else 0:,} points  |  front end (SAM 3 + {opts['model']}): "
-                     f"{frontend.status}",
-                     f"Pose error now: odometry only {100 * e_odo[0]:.1f} cm {e_odo[1]:+.2f} deg  |  "
-                     f"registered {100 * e_est[0]:.1f} cm {e_est[1]:+.2f} deg"
+            draw_lines(snap, state.get("box"), T_now)
+            lines = [f"Keyframes {snap['n'] if snap else 0}  |  map {snap['map_points'] if snap else 0:,} points  |  "
+                     f"front end (SAM 3 + {opts['model']}): {frontend.status}"
                      + ("  |  moving" if v or w else "  |  stopped")]
-            if snap is not None:
-                k_ = snap["last"]
-                ek = pose_error(k_.T_reg, k_.T_true)
-                lines.append(f"Last keyframe ICP: corrected {100 * k_.icp['correction_m']:.1f} cm "
-                             f"{k_.icp['correction_deg']:+.2f} deg, {k_.icp['matched']:,} matches, median residual "
-                             f"{100 * k_.icp['median_residual_m']:.1f} cm, error after {100 * ek[0]:.1f} cm "
-                             f"{ek[1]:+.2f} deg ({k_.sec:.1f} s)" if k_.icp else
-                             f"Last keyframe at {'the map origin (first keyframe)' if snap['n'] == 1 else 'its odometry pose'}"
-                             f" (error {100 * ek[0]:.1f} cm {ek[1]:+.2f} deg)")
             if p_pending:
                 lines.append("PIPELINE: waiting for the robot to stand still for two LiDAR scans ...")
             elif worker.busy or worker.jobs.qsize():
@@ -1039,16 +869,6 @@ def run(opts, *, app, stage, robot, lidar, lidar_sensor, T_world_lidar, robot_xy
                                        f"{g['text']}" + (f"\nmean token log-probabilities: {lp}" if lp else ""))
                 elif state.get("step", "").startswith("2."):
                     lbl["gpt"].text = f"waiting for {g['model']} (reasoning effort {g['effort']}) ... {now - g['t0']:.0f} s"
-        if now - last_map > 0.5:
-            last_map = now
-            paths, markers = [], [(T_true_now[:2, 3], yaw_of(T_true_now), C_TRUE), (T_est[:2, 3], yaw_of(T_est), C_REG)]
-            if snap is not None:
-                for key, nowT, c in (("T_true", T_true_now, C_TRUE), ("T_odom", T_odom_now, C_ODOM), ("T_reg", T_est, C_REG)):
-                    paths.append((np.vstack([snap[key][:, :2, 3], nowT[:2, 3]]), c))
-            o = openings[sel]
-            segment = to_world(o["cube"], np.array(o["clear_y"]), 0.0, 0.0)[:, :2]
-            set_image("map", map_panel(snap["logodds"] if snap else mapper.logodds, mapper.occ_origin, paths, markers,
-                                       segment))
 
     # ---- save
     print("teleop: finishing the pipeline in progress and saving ...", flush=True)
@@ -1061,19 +881,9 @@ def run(opts, *, app, stage, robot, lidar, lidar_sensor, T_world_lidar, robot_xy
             run_dir / "teleop_session.npz",
             points=np.concatenate([k.points for k in kfs]),
             scan=np.concatenate([np.full(len(k.points), i, np.int32) for i, k in enumerate(kfs)]),
-            T_true=np.stack([k.T_true for k in kfs]), T_odom=np.stack([k.T_odom for k in kfs]),
-            T_prior=np.stack([k.T_prior for k in kfs]), T_reg=np.stack([k.T_reg for k in kfs]))
-        summary = dict(
-            options=opts, keyframes=[
-                dict(registered=k.registered, icp=k.icp, sec=round(k.sec, 3),
-                     odometry_error=pose_error(k.T_odom, k.T_true), prior_error=pose_error(k.T_prior, k.T_true),
-                     registered_error=pose_error(k.T_reg, k.T_true)) for k in kfs],
-            pipeline_runs=worker.runs)
+            T_world_lidar=np.stack([k.T for k in kfs]))
+        summary = dict(options=opts, keyframes=[dict(sec=round(k.sec, 3)) for k in kfs], pipeline_runs=worker.runs)
         (run_dir / "teleop_session.json").write_text(json.dumps(summary, indent=1, default=float))
-        Image.fromarray(map_panel(
-            mapper.logodds, mapper.occ_origin,
-            [(np.stack([k.T_true[:2, 3] for k in kfs]), C_TRUE), (np.stack([k.T_odom[:2, 3] for k in kfs]), C_ODOM),
-             (np.stack([k.T_reg[:2, 3] for k in kfs]), C_REG)], [])).save(run_dir / "teleop_map.png")
         print(f"teleop: {len(kfs)} keyframes, {len(worker.runs)} pipeline runs saved to {run_dir}", flush=True)
     draw.clear_points()
     draw.clear_lines()
@@ -1111,22 +921,16 @@ def main():
     ap.add_argument("--model", default="gpt-6.1-terra", help="VLM for step 2 (main.py's default)")
     ap.add_argument("--effort", default="high", help="VLM reasoning effort")
     ap.add_argument("--detail", default="original", help="VLM image detail")
-    ap.add_argument("--odom_noise", nargs=2, type=float, default=[0.02, 0.5], metavar=("XY_M", "YAW_DEG"),
-                    help="random odometry error per sqrt(m) driven")
-    ap.add_argument("--odom_drift", type=float, default=0.5, help="systematic odometry yaw drift (deg per m driven)")
     ap.add_argument("--speed", nargs=2, type=float, default=[0.6, 30.0], metavar=("M_S", "DEG_S"))
-    ap.add_argument("--no_register", action="store_true", help="start with registration off")
     ap.add_argument("--no_frontend", action="store_true", help="do not start SAM 3 / GPT (P then stops after step 0)")
     ap.add_argument("--frontend_python", default=None, help="python of the dl env (default: found with conda)")
-    ap.add_argument("--seed", type=int, default=0, help="odometry noise seed")
     ap.add_argument("--autodrive", nargs="+", metavar="V,W,SEC|P",
                     help="drive a script instead of the keyboard, then save and quit: segments of forward speed (m/s), "
                          "yaw rate (deg/s) and duration (s), or P to press P, e.g. 0,0,30 P 0,0,40 0.5,0,2 P 0,0,40")
     ap.add_argument("--run", help="run folder (default results/<ts>_teleop)")
     a = ap.parse_args()
     from run_dir import new_run
-    run = new_run("teleop", [__file__, HERE / "sim_firecode_racks.py", PROJECT / "lidar_backend" / "scan_fusion.py",
-                             PROJECT / "lidar_backend" / "clearance_check.py",
+    run = new_run("teleop", [__file__, HERE / "sim_firecode_racks.py", PROJECT / "lidar_backend",
                              PROJECT / "vlm_frontend" / "frontend_server.py", PROJECT / "vlm_frontend" / "main.py"], a.run)
     server, port_file = None, None
     if not a.no_frontend:
@@ -1136,8 +940,7 @@ def main():
         server = subprocess.Popen([a.frontend_python or dl_python(), str(PROJECT / "vlm_frontend" / "frontend_server.py"),
                                    "--port_file", str(port_file)], stdout=log, stderr=subprocess.STDOUT, cwd=PROJECT)
     script = [s if s.upper() == "P" else [float(x) for x in s.split(",")] for s in a.autodrive] if a.autodrive else None
-    opts = dict(odom_noise=a.odom_noise, odom_drift=a.odom_drift, speed=a.speed, no_register=a.no_register,
-                seed=a.seed, run=str(run), model=a.model, effort=a.effort, detail=a.detail,
+    opts = dict(speed=a.speed, run=str(run), model=a.model, effort=a.effort, detail=a.detail,
                 frontend_port_file=str(port_file) if port_file else None,
                 autodrive=[s.upper() if isinstance(s, str) else s for s in script] if script else None)
     dataset = a.dataset.resolve()
