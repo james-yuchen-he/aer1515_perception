@@ -1,0 +1,277 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{lmodern}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,mathtools,bm}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage{listings}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black,citecolor=blue!50!black]{hyperref}
+
+\lstset{basicstyle=\ttfamily\small,columns=fullflexible,keepspaces=true,frame=single,
+        framesep=4pt,backgroundcolor=\color{gray!6},rulecolor=\color{gray!40},language=Python}
+
+\setlength{\emergencystretch}{3em}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\T}[2]{\bm{T}_{\mathrm{#1}\,\mathrm{#2}}}
+\newcommand{\Rot}[2]{\bm{R}_{\mathrm{#1}\,\mathrm{#2}}}
+\newcommand{\tr}[2]{\bm{t}_{\mathrm{#1}\,\mathrm{#2}}}
+\newcommand{\p}{\bm{p}}
+\newcommand{\K}{\bm{K}}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{Camera Intrinsics, Extrinsics and LiDAR Projection\\[2pt]
+\large A primer for the AER1515 pallet free-space project}
+\date{22 November 2026}
+
+\begin{document}
+\maketitle
+
+\noindent The whole pipeline rests on one chain of transforms: a LiDAR return is moved from the LiDAR frame to the
+world frame, from the world frame to the camera frame, and finally onto the image by the camera intrinsics. This note
+explains each link with the conventions used in the project code, and ends with reading recommendations.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[node distance=1.9cm, box/.style={draw, rounded corners=3pt, minimum width=2.1cm,
+  minimum height=0.9cm, align=center, fill=gray!6}, >={Stealth[length=2.5mm]}]
+\node[box] (L) {LiDAR frame\\[-1pt]\footnotesize $\p_{\ell}$};
+\node[box, right=of L] (W) {world frame\\[-1pt]\footnotesize $\p_{w}$};
+\node[box, right=of W] (C) {camera frame\\[-1pt]\footnotesize $\p_{c}$};
+\node[box, right=of C] (U) {pixel\\[-1pt]\footnotesize $(u,v)$};
+\draw[->] (L) -- node[above]{\footnotesize $\T{w}{\ell}$} (W);
+\draw[->] (W) -- node[above]{\footnotesize $\T{w}{c}^{-1}$} (C);
+\draw[->] (C) -- node[above]{\footnotesize $\K$, $\div z$} (U);
+\end{tikzpicture}
+\caption{The projection chain used to bring LiDAR points into the image.}
+\end{figure}
+
+%-------------------------------------------------------------------------------------------------------------------
+\section{Coordinate frames}
+
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+frame & axes & defined by \\
+\midrule
+world  & floor at $z=0$, $z$ up & Blender scene \\
+camera & OpenCV: $x$ right, $y$ down, $z$ forward (optical axis) & \code{scene.json} $\to$ \code{camera.T\_world\_cam} \\
+LiDAR  & sensor frame, level, $z$ up & \code{scene.json} $\to$ \code{lidar.T\_world\_lidar} \\
+pixel  & $u$ right, $v$ down, origin at the top-left corner & image \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%-------------------------------------------------------------------------------------------------------------------
+\section{Extrinsics: where a sensor is}
+
+A pose is a rigid transform
+\begin{equation}
+  \T{a}{b} = \begin{bmatrix} \Rot{a}{b} & \tr{a}{b} \\ \bm{0}^\top & 1 \end{bmatrix} \in SE(3),
+  \qquad \Rot{a}{b} \in SO(3),\; \tr{a}{b} \in \R^3 .
+\end{equation}
+\textbf{Naming rule:} $\T{a}{b}$ maps coordinates expressed in frame $b$ into frame $a$,
+\begin{equation}
+  \p_a = \Rot{a}{b}\,\p_b + \tr{a}{b}.
+\end{equation}
+Transforms then chain by matching inner subscripts, $\T{a}{c} = \T{a}{b}\,\T{b}{c}$, and the inverse is
+\begin{equation}
+  \T{a}{b}^{-1} = \T{b}{a} = \begin{bmatrix} \Rot{a}{b}^\top & -\Rot{a}{b}^\top \tr{a}{b} \\ \bm{0}^\top & 1 \end{bmatrix},
+\end{equation}
+because $\bm{R}^{-1} = \bm{R}^\top$ for a rotation. Two facts make the parts easy to read:
+the columns of $\Rot{w}{c}$ are the camera's $x$, $y$, $z$ axes written in world coordinates, and $\tr{w}{c}$ is the
+camera centre in the world.
+
+\paragraph{Camera.} \code{scene.json} stores $\T{w}{c}$ (camera $\to$ world). Projection needs the opposite direction,
+\begin{equation}
+  \p_c = \Rot{w}{c}^\top\,(\p_w - \tr{w}{c}).
+  \label{eq:world-to-cam}
+\end{equation}
+In \code{lidar\_backend/surface\_ransac.py} (\code{to\_camera}) the points are stored as rows of an $N\times 3$ array,
+so \eqref{eq:world-to-cam} is written transposed, $(\p_w - \bm{t})^\top \bm{R} = \bigl(\bm{R}^\top(\p_w-\bm{t})\bigr)^\top$:
+\begin{lstlisting}
+Pc = (P - T_wc[:3, 3]) @ T_wc[:3, :3]        # world -> camera, row vectors
+\end{lstlisting}
+
+\paragraph{LiDAR.} Scans are stored in the LiDAR frame and moved to the world with $\T{w}{\ell}$
+(\code{load\_scene}):
+\begin{equation}
+  \p_w = \Rot{w}{\ell}\,\p_\ell + \tr{w}{\ell}
+  \qquad\Longleftrightarrow\qquad
+  \code{P = P\_l @ R.T + t}.
+\end{equation}
+
+\paragraph{LiDAR-to-camera extrinsic.} Composing the two gives the transform a real system calibrates directly:
+\begin{equation}
+  \T{c}{\ell} = \T{w}{c}^{-1}\,\T{w}{\ell}
+  = \begin{bmatrix} \Rot{w}{c}^\top \Rot{w}{\ell} & \Rot{w}{c}^\top(\tr{w}{\ell} - \tr{w}{c}) \\ \bm{0}^\top & 1 \end{bmatrix}.
+\end{equation}
+In the simulated rig the LiDAR is level, turned only about the vertical axis to face the camera's horizontal viewing
+direction, and mounted 25\,cm directly above the camera: $\tr{w}{\ell} = \tr{w}{c} + (0,0,0.25)^\top$\,m. The camera is
+tilted down, so the 25\,cm offset is not along a single camera axis, and $\Rot{w}{c}^\top\Rot{w}{\ell}$ is not the
+identity.
+
+%-------------------------------------------------------------------------------------------------------------------
+\section{Intrinsics: from a 3D direction to a pixel}
+
+\subsection{The pinhole model}
+For a point $\p_c = (x, y, z)^\top$ in the camera frame with $z > 0$,
+\begin{equation}
+  z \begin{bmatrix} u \\ v \\ 1 \end{bmatrix} = \K \begin{bmatrix} x \\ y \\ z \end{bmatrix},
+  \qquad
+  \K = \begin{bmatrix} f_x & s & c_x \\ 0 & f_y & c_y \\ 0 & 0 & 1 \end{bmatrix},
+\end{equation}
+that is, with $s = 0$,
+\begin{equation}
+  u = f_x \frac{x}{z} + c_x, \qquad v = f_y \frac{y}{z} + c_y .
+  \label{eq:pinhole}
+\end{equation}
+\begin{itemize}
+  \item $f_x, f_y$ are the focal length divided by the pixel pitch, in pixels. With square pixels $f_x = f_y = f$.
+  \item $(c_x, c_y)$ is the principal point, where the optical axis meets the image.
+  \item $s$ is the skew; it is zero for practically every modern sensor.
+\end{itemize}
+In the simulator $f$ follows from the image width $W = 960$\,px and the horizontal field of view of $60^\circ$:
+\begin{equation}
+  f = \frac{W/2}{\tan(\mathrm{HFOV}/2)} = \frac{480}{\tan 30^\circ} \approx 831\ \text{px},
+  \qquad (c_x, c_y) \approx (480, 360).
+\end{equation}
+One pixel at depth $z$ spans $z/f$ metres: $3.6$\,mm at $z = 3$\,m.
+
+\subsection{The camera matrix}
+Combining \eqref{eq:world-to-cam} and the pinhole model gives the $3\times 4$ camera matrix that maps homogeneous world
+points straight to homogeneous pixels:
+\begin{equation}
+  \lambda\,\tilde{\bm{u}} = \bm{P}\,\tilde{\p}_w,
+  \qquad
+  \bm{P} = \K\,\bigl[\,\Rot{w}{c}^\top \;\big|\; -\Rot{w}{c}^\top \tr{w}{c}\,\bigr],
+  \qquad \lambda = z .
+\end{equation}
+
+\subsection{Back-projection: why the project needs LiDAR}
+Inverting the projection does not give a point, only a ray. The pixel $\tilde{\bm{u}} = (u, v, 1)^\top$ is the image
+of every point on
+\begin{equation}
+  \p_w(\lambda) = \tr{w}{c} + \lambda\,\Rot{w}{c}\,\K^{-1}\tilde{\bm{u}}, \qquad \lambda > 0 .
+\end{equation}
+The depth $\lambda$ is lost. A pointing VLM or a SAM mask therefore delivers rays; the LiDAR supplies where along each
+ray the surface is. This is the split between semantics (front end) and metric geometry (LiDAR backend).
+
+\subsection{Lens distortion}
+Real lenses bend straight lines. The usual Brown--Conrady model (OpenCV's convention) acts on the normalised
+coordinates $x' = x/z$, $y' = y/z$, with $r^2 = x'^2 + y'^2$:
+\begin{align}
+  x'' &= x'\,(1 + k_1 r^2 + k_2 r^4 + k_3 r^6) + 2 p_1 x' y' + p_2 (r^2 + 2 x'^2), \\
+  y'' &= y'\,(1 + k_1 r^2 + k_2 r^4 + k_3 r^6) + p_1 (r^2 + 2 y'^2) + 2 p_2 x' y',
+\end{align}
+and then $u = f_x x'' + c_x$, $v = f_y y'' + c_y$. The simulator renders an ideal pinhole, so the project uses
+\eqref{eq:pinhole} directly. A real camera needs calibration first (Zhang's checkerboard method,
+\code{cv2.calibrateCamera}) and undistortion of the image or the points.
+
+%-------------------------------------------------------------------------------------------------------------------
+\section{The LiDAR measurement model}
+
+A spinning LiDAR measures each return in spherical coordinates in its own frame: range $r$, azimuth $\theta$ and
+elevation $\varphi$. In Cartesian form,
+\begin{equation}
+  \p_\ell = r \begin{bmatrix} \cos\varphi \cos\theta \\ \cos\varphi \sin\theta \\ \sin\varphi \end{bmatrix}.
+\end{equation}
+The simulated OS0-128-like sensor uses 128 channels and 1024 columns,
+\begin{equation}
+  \varphi_k = -45^\circ + k\,\frac{90^\circ}{127}, \quad k = 0, \dots, 127,
+  \qquad
+  \theta_j = \frac{2\pi j}{1024}, \quad j = 0, \dots, 1023,
+\end{equation}
+so adjacent channels are $\delta = 90^\circ/127 \approx 0.709^\circ$ apart. Noise is added along the beam only,
+\begin{equation}
+  \tilde r = r + \varepsilon, \qquad \varepsilon \sim \mathcal{N}(0, \sigma^2), \quad \sigma = 1\ \text{cm}.
+\end{equation}
+The inverse recovers a point's beam indices; this is what \code{deck\_between\_beams} in
+\code{occupancy\_grid.py} does:
+\begin{gather}
+  \varphi = \operatorname{atan2}\!\bigl(z, \sqrt{x^2 + y^2}\bigr), \qquad
+  \theta = \operatorname{atan2}(y, x) \bmod 2\pi, \\
+  k = \operatorname{round}\!\Bigl(\frac{\varphi + 45^\circ}{90^\circ}\cdot 127\Bigr), \qquad
+  j = \operatorname{round}\!\Bigl(\frac{\theta}{2\pi}\cdot 1024\Bigr) \bmod 1024 .
+\end{gather}
+
+\paragraph{What a real Ouster adds.} The elevation angles are not evenly spaced (each unit ships a per-beam table);
+the beams start a few centimetres from the sensor's centre; and the sensor moves during a 100\,ms sweep, so a moving
+rig needs the points corrected for that motion (``deskewing'').
+
+%-------------------------------------------------------------------------------------------------------------------
+\section{LiDAR to image: the full chain}
+
+Putting everything together, a LiDAR return lands at
+\begin{equation}
+  z \begin{bmatrix} u \\ v \\ 1 \end{bmatrix}
+  = \K\,\Rot{w}{c}^\top\bigl(\Rot{w}{\ell}\,\p_\ell + \tr{w}{\ell} - \tr{w}{c}\bigr),
+\end{equation}
+and it is kept only if it is in front of the camera and inside the image:
+\begin{equation}
+  z > 0.1\ \text{m}, \qquad 0 \le u < 960, \qquad 0 \le v < 720 .
+\end{equation}
+The depth test matters: a point behind the camera still produces a finite $(u, v)$ from \eqref{eq:pinhole}.
+
+\paragraph{Parallax.} The two sensors sit 25\,cm apart, so they do not see the same surfaces. A LiDAR point can land
+on a pixel while being hidden from the camera, for example on the deck just behind a box edge that the higher LiDAR
+looks over. The backend therefore keeps, for each seed pixel, only the LiDAR points within 30\,cm of the nearest one
+(the ``front band'' in \code{seed\_neighbours}). Real systems use a z-buffer or an explicit occlusion test for the same
+reason.
+
+\paragraph{The KITTI equivalent.} The KITTI development kit writes the same chain as
+$\bm{y} = \bm{P}_2\,\bm{R}_0^{\mathrm{rect}}\,\bm{T}_{\mathrm{velo}\to\mathrm{cam}}\,\bm{x}$:
+LiDAR-to-camera extrinsic, then a rectifying rotation, then the $3\times 4$ projection of camera 2.
+
+%-------------------------------------------------------------------------------------------------------------------
+\section{How much calibration error costs}
+
+Differentiating \eqref{eq:pinhole} gives the pixel shift caused by a small extrinsic error.
+A translation $\Delta$ perpendicular to the optical axis changes $x$ by $\Delta$, and a small rotation $\epsilon$
+(radians) about an axis perpendicular to the optical axis changes $x$ by about $\epsilon z$ near the image centre:
+\begin{equation}
+  \Delta u \approx \frac{f}{z}\,\Delta \quad\text{(translation)},
+  \qquad
+  \Delta u \approx f\,\epsilon \quad\text{(rotation, independent of depth)}.
+\end{equation}
+With the project's $f \approx 831$\,px:
+\begin{center}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+error & formula & pixel shift \\
+\midrule
+rotation $0.1^\circ$ ($1.75\times 10^{-3}$ rad) & $f\epsilon$ & $\approx 1.5$ px \\
+translation 1\,cm at $z = 3$\,m & $f\Delta/z$ & $\approx 2.8$ px \\
+\bottomrule
+\end{tabular}
+\end{center}
+Both are small next to the backend's 12\,px seed radius (about 4.3\,cm at 3\,m). That is the quantitative reason the
+assumption of perfect extrinsics (S1 in the architecture review) is a modest risk on real data rather than a fatal one.
+
+%-------------------------------------------------------------------------------------------------------------------
+\section{Recommended reading}
+
+Read in this order:
+\begin{enumerate}
+  \item \textbf{R.~Szeliski}, \emph{Computer Vision: Algorithms and Applications}, 2nd ed., Springer, 2022.
+        Free PDF at \url{https://szeliski.org/Book}. Section~2.1 covers transforms and 3D$\to$2D projection,
+        including intrinsics and lens distortion. The most readable start.
+  \item \textbf{R.~Hartley and A.~Zisserman}, \emph{Multiple View Geometry in Computer Vision}, 2nd ed., Cambridge
+        University Press, 2004. Chapter~6, ``Camera Models'' (then Chapter~7 for estimating $\bm{P}$). The standard
+        reference for $\K$, $[\bm{R} \mid \bm{t}]$ and the camera matrix; dense, so read it after Szeliski.
+  \item \textbf{T.~D.~Barfoot}, \emph{State Estimation for Robotics}, Cambridge University Press (free PDF on the
+        author's website). Its primer on three-dimensional geometry is very careful about frame notation and poses,
+        and gives sensor models for the perspective camera and for range--azimuth--elevation sensors, i.e.\ the LiDAR.
+        Section numbers differ between editions.
+\end{enumerate}
+\noindent\textbf{Optional, more hands-on:} P.~Corke, \emph{Robotics, Vision and Control}, 3rd ed., Springer, 2023,
+the chapters on representing pose and on image formation, with Python examples.
+
+\medskip\noindent
+No textbook covers LiDAR--camera extrinsic calibration in depth; that literature is in papers, worth reading once the
+project moves to real sensor data.
+
+\end{document}

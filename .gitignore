@@ -1,0 +1,44 @@
+# Python virtual environments (venv / virtualenv)
+.venv/
+.venv-*/
+venv/
+venv-*/
+env/
+.env/
+ENV/
+pyvenv.cfg
+
+# Conda environments (prefix envs inside the project, e.g. isaac_sim/env)
+isaac_sim/env/
+conda-meta/
+.conda/
+envs/
+
+# Python caches and build artefacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Install logs
+isaac_sim/install.log
+
+# Legacy work no longer used by the shelf-capacity pipeline (moved here 2026-12-01; see archive/README.md)
+archive/
+
+# Data and run outputs (too large for git; regenerate with the generators / scripts)
+isaac_sim_scenes/*/
+isaac_sim_scenes/*.log
+results/
+
+# Course handout
+AER_1515_Project_Instructions*.pdf
+
+# OS / editor junk
+.DS_Store

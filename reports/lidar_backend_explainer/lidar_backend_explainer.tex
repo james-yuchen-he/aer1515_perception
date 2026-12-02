@@ -1,0 +1,572 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,patterns,decorations.pathreplacing}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\setlist{itemsep=2pt,topsep=3pt}
+\newcommand{\code}[1]{\texttt{\small #1}}
+\newcommand{\vect}[1]{\mathbf{#1}}
+\newcommand{\pct}[1]{\operatorname{P}_{#1}}
+\definecolor{beam}{HTML}{E8A33D}
+\definecolor{post}{HTML}{8A8F98}
+\definecolor{plane}{HTML}{7B4FC9}
+\definecolor{edge}{HTML}{D81B60}
+\definecolor{ray}{HTML}{1E88E5}
+
+\newtcolorbox{keybox}[1]{colback=blue!3,colframe=blue!40!black,fonttitle=\bfseries,title={#1}}
+\newtcolorbox{issuebox}[1]{colback=red!3,colframe=red!50!black,fonttitle=\bfseries,title={#1}}
+
+\title{The LiDAR backend, step by step\\[2pt]\large How \code{lidar\_backend/clearance\_check.py} turns boundary masks and LiDAR scans into a bay box and an occupancy grid}
+\author{AER1515 project: pallet-rack clearance checking}
+\date{Code as of 30 November 2026}
+
+\sloppy
+\begin{document}
+\maketitle
+
+\begin{keybox}{Read this first: the choices that may differ from what you expected}
+\begin{enumerate}[leftmargin=*]
+\item \textbf{The bay box is not built from LiDAR points alone.} Each edge uses whichever sensor resolves it best:
+  \begin{itemize}
+  \item the left and right edges come from LiDAR points on the upright masks;
+  \item the top edge, and the bottom edge when the bay sits on a beam, come from the beam mask's \emph{image pixels}, projected onto the LiDAR-fitted front plane;
+  \item the bottom edge of a floor-level bay comes from a plane fitted to the LiDAR points on the floor mask.
+  \end{itemize}
+\item \textbf{The front plane is the face of the beams.} It is fitted to the LiDAR points on the beam masks only. The upright faces stand about 3.8\,cm in front of the beam faces in these scenes.
+\item \textbf{The bay frame hangs off that fitted plane.} ``Up'' is gravity projected onto the plane, so it leans if the plane leans. Only the depth coordinate is zero on the plane; the other two keep the map frame's origin.
+\item \textbf{The bay depth is not measured.} It is a prior: 42\,in (1.0668\,m) behind the front plane, plus a 10\,cm allowance in front for overhanging loads.
+\item \textbf{A LiDAR point counts as ``on a mask'' only if the camera can see it.} The test is a z-buffer built from the LiDAR points themselves. Without it, points the camera cannot see, such as points behind an upright in a scan from another pose, would land on the mask.
+\item \textbf{Every edge is a robust extreme} (a 1st or 99th percentile), not a mean or a line fit. The bottom of the box starts 5\,cm above the lower bound.
+\item \textbf{Scans are not merged into one cloud.} Each keeps its sensor origin, because free space comes from tracing every ray from the sensor that cast it.
+\item \textbf{The grid has three states.} In the 3D variant, the one used, a cell is FREE only if the \emph{whole height} of the opening above it was seen empty.
+\item \textbf{The yes/no fit decision is not written yet.} \code{check\_clearance} stops after the grid with \code{NotImplementedError}.
+\end{enumerate}
+\end{keybox}
+
+\tableofcontents
+\newpage
+
+%=====================================================================================================
+\section{Overview}
+
+The backend answers one question per bay: given the four boundary masks the VLM front end picked (left and right upright, upper and lower bound) and the LiDAR scans, where exactly is the bay's free volume, and which parts of it are known to be empty or occupied? Figure~\ref{fig:pipeline} shows the data flow. The steps run in this order in \code{check\_clearance}:
+
+\begin{enumerate}[label=\textbf{Step \arabic*},leftmargin=4.2em,start=0]
+\item \textbf{Mask--point association} (\code{camera\_view}, \code{points\_in\_mask}). Project every LiDAR point into the image, drop the points the camera cannot see, and list the points that land on each mask.
+\item \textbf{Front plane} (\code{estimate\_front\_plane}). Fit a RANSAC plane to the points on the beam masks. This plane is the bay's front face.
+\item \textbf{Bay box} (\code{bay\_cube}). Build a bay coordinate frame on that plane, find the four edges of the opening in it, and extrude the opening 42\,in into the shelf.
+\item \textbf{Occupancy grid} (\code{occupancy\_grid\_3d}, or \code{OccupancyGrid3D} incrementally). Trace every LiDAR ray through the box. Mark each 1\,cm top-down cell UNKNOWN, FREE or OCCUPIED.
+\item \textbf{Fit decision} (not implemented). Turn the grid into a \code{CargoFitVerdict(is\_sure, fits\_additional)} for each requested cargo.
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  node distance=5mm and 7mm,
+  io/.style={draw,rounded corners,fill=gray!8,align=center,font=\small,minimum height=10mm,text width=30mm},
+  st/.style={draw,thick,rounded corners,fill=blue!6,align=center,font=\small,minimum height=12mm,text width=34mm},
+  todo/.style={st,fill=red!6,dashed},
+  ar/.style={-{Latex[length=2mm]},thick}]
+\node[io] (scans) {LiDAR scans\\(points + sensor origin each)};
+\node[io,below=of scans] (cam) {Camera pose $T$,\\intrinsics $K$};
+\node[io,below=of cam] (q) {\code{BayCubeQuery}: 4 masks\\(+\code{is\_floor} flag), cargo};
+\node[st,right=12mm of cam] (s0) {\textbf{0} Mask--point association\\ (projection + z-buffer)};
+\node[st,right=of s0] (s1) {\textbf{1} Front plane\\RANSAC on beam points};
+\node[st,below=of s1] (s2) {\textbf{2} Bay frame + box\\edges from posts, beams, floor};
+\node[st,below=of s2] (s3) {\textbf{3} Occupancy grid\\ray tracing, 3 states};
+\node[todo,left=of s3] (s4) {\textbf{4} Fit decision\\(not implemented)};
+\draw[ar] (scans) -| ($(s0.north)+(-5mm,0)$);
+\draw[ar] (cam) -- (s0);
+\draw[ar] (q) -| ($(s0.south)+(-5mm,0)$);
+\draw[ar] (s0) -- (s1);
+\draw[ar] (s1) -- node[right,font=\scriptsize]{$\vect n$, $d$} (s2);
+\draw[ar] (s0.south east) to[bend right=10] node[below left,font=\scriptsize]{points per mask} (s2.west);
+\draw[ar] (s2) -- node[right,font=\scriptsize]{box} (s3);
+\draw[ar] (scans.north) -- ++(0,4mm) -| ($(s1.east)+(6mm,0)$) |- (s3.east);
+\draw[ar] (s3) -- node[above,font=\scriptsize]{grid} (s4);
+\end{tikzpicture}
+\caption{Backend data flow. Step 3 uses the raw scans again, since it traces each ray from its own sensor origin.}
+\label{fig:pipeline}
+\end{figure}
+
+\paragraph{Inputs.}
+\begin{itemize}[leftmargin=*]
+\item \textbf{LiDAR scans} (\code{scan\_fusion.LidarScan}). Each scan holds points $(N,3)$ and its sensor origin $(3,)$, both in the map frame. The scenes use an Ouster OS0-128 (128 channels, 1024 columns, 10\,Hz) simulated with Isaac RTX.
+  \begin{itemize}
+  \item The \emph{reference} scan is taken at the same pose as the RGB image and defines the map frame.
+  \item The sweep datasets add a stop-and-scan sweep across the bay (11 scans).
+  \item Sweep poses can be perturbed (simulated odometry error) and corrected by planar point-to-plane ICP (x, y, yaw) onto the reference scan (\code{scan\_fusion.PlanarICP}).
+  \item In the teleop, scans arrive one at a time as the robot drives.
+  \end{itemize}
+\item \textbf{Camera}: intrinsics $K$ and pose $T$ (camera to map, OpenCV axes: $x$ right, $y$ down, $z$ forward). The images are $1280\times960$.
+\item \textbf{Query} (\code{interface.BayCubeQuery}): four \code{FrontBoundaryMask}s, each a boolean $(H,W)$ image mask. \code{upper\_bound} or \code{lower\_bound} may be missing. \code{is\_floor} marks a floor mask used as the lower bound.
+\end{itemize}
+The code assumes the map frame is gravity aligned ($z$ up), which holds in the simulated scenes.
+
+%=====================================================================================================
+\section{Step 0: which LiDAR points belong to which mask}
+
+Every later step needs ``the LiDAR points on mask $M$''. The masks live in the image, so each point $\vect p$ is projected into it:
+\begin{equation}
+\vect p_c = R^\top(\vect p - \vect c),\qquad
+u = f_x \frac{p_{c,x}}{p_{c,z}} + c_x,\qquad v = f_y \frac{p_{c,y}}{p_{c,z}} + c_y,
+\end{equation}
+where $(R,\vect c)$ is the camera pose $T$. A point is on the mask if the pixel $(\lfloor u\rfloor,\lfloor v\rfloor)$ is in the mask (\code{points\_in\_mask}). If the mask is a stack of several masks, their union is used.
+
+\paragraph{The visibility test (z-buffer).} Projection alone is not enough. A LiDAR return from the wall behind an upright projects onto the upright's mask if the LiDAR saw it and the camera did not, because the two sensors sit at different places. The sweep scans are taken from other poses and see behind the posts and beams, so this happens often. \code{camera\_view} therefore keeps a point only if the camera could plausibly see it:
+\begin{enumerate}[leftmargin=*]
+\item Drop points less than 0.1\,m in front of the camera or outside the image.
+\item Build a sparse depth image from the points: $Z(u,v)$ = smallest point depth landing on that pixel.
+\item Erode it with a $7\times7$ minimum filter (\code{VISIBLE\_RADIUS\_PX} = 3). LiDAR points are sparse in the image, so the nearest surface in a neighbourhood stands in for the pixel's own surface.
+\item The point is \emph{visible} if its depth is at most the neighbourhood minimum plus 10\,cm (\code{VISIBLE\_BAND}).
+\end{enumerate}
+The z-buffer is built from the LiDAR points themselves: the backend has no depth camera. A point is ``hidden'' only if another LiDAR point within 3 pixels is more than 10\,cm closer to the camera. Figure~\ref{fig:points} shows the result on one bay. Grey dots are points on a mask that the z-buffer rejected; crosses are visible points that actually lie on another object.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{figs/bay63_points.png}
+\caption{Step 0 and Step 2 on hard\_25 scene\_000 bay 63, with the masks GPT picked. (a)~The LiDAR points on each picked mask. (b)~Side view: the fitted front plane, and the estimated vs true bottom and top. (c)~Top view of the upright points and the $\pm$8\,cm front-post band. (d)~Beam-mask pixels projected onto the plane. The top edge here is 10\,in too low; Section~\ref{sec:issues} explains why.}
+\label{fig:points}
+\end{figure}
+
+%=====================================================================================================
+\section{Step 1: the front plane}
+
+\paragraph{What it does.} \code{estimate\_front\_plane} collects the visible LiDAR points on the upper and lower beam masks and fits a plane $\vect n\cdot\vect p + d = 0$ to them by RANSAC (\code{surface\_ransac.ransac\_plane}):
+\begin{itemize}[leftmargin=*]
+\item 300 iterations, each a plane through 3 random points;
+\item a point is an inlier if it lies within 1.5\,cm of the plane (\code{PLANE\_TOL}, about 1.5$\times$ the 1\,cm LiDAR noise);
+\item the plane with the most inliers wins, and there is no least-squares refit afterwards;
+\item the normal is flipped to point at the camera: $\vect n\cdot\vect c + d > 0$.
+\end{itemize}
+It needs at least 10 points on the beam masks (\code{MIN\_SEED\_POINTS}). Otherwise it raises \code{ValueError} (``not enough LiDAR support'').
+
+\paragraph{Why beams, and only beams.}
+\begin{itemize}[leftmargin=*]
+\item A beam's front face is a long, flat, vertical strip spanning the opening, which is exactly the plane the opening lies in. Upright masks also include the post's side faces and the holes in it (LiDAR sees through the perforations), so they are poor plane samples.
+\item The floor mask is excluded. It is horizontal and says nothing about where the front face is. If the only bound GPT found is the floor, the step raises an error.
+\item With both beams the plane is well constrained. With one beam, a thin horizontal strip constrains rotation about the beam axis poorly. On single-beam floor bays the fitted plane tilts 3--4$^\circ$ from vertical.
+\end{itemize}
+
+\paragraph{What the plane is, physically.} The beams in these racks are recessed: the beam faces sit about 3.8\,cm behind the upright faces. The fitted plane is the \emph{beam} face, so the upright faces are at bay depth $y\approx-0.04$\,m (Figure~\ref{fig:points}b).
+
+%=====================================================================================================
+\section{Step 2: the bay frame and the bay box}
+
+\subsection{The bay frame}
+The front plane defines a right-handed frame (\code{BayCube}):
+\begin{align}
+\vect y &= -\vect n && \text{into the shelf (away from the camera)}\\
+\vect z &= \frac{\hat{\vect e}_z - (\hat{\vect e}_z\cdot\vect n)\,\vect n}{\lVert\hat{\vect e}_z - (\hat{\vect e}_z\cdot\vect n)\,\vect n\rVert} && \text{gravity ``up'' projected onto the plane}\\
+\vect x &= \vect z\times\vect n && \text{along the beam, left to right in the image}
+\end{align}
+A map point $\vect p$ has bay coordinates
+\begin{equation}
+x = \vect x\cdot\vect p,\qquad y = \vect y\cdot\vect p - d,\qquad z = \vect z\cdot\vect p .
+\end{equation}
+Only $y$ is anchored: $y=0$ on the front plane. $x$ and $z$ are plain projections with the map origin, so the edges below are absolute values, not offsets from a bay corner. If the plane tilts, $\vect z$ tilts with it. The box is then a slightly leaning box, and a flat floor looks sloped in bay coordinates.
+
+\subsection{The box}
+The box is axis aligned in the bay frame:
+\begin{equation}
+\text{lo} = (x_\text{lo},\; -0.10\,\text{m},\; z_\text{lo}),\qquad
+\text{hi} = (x_\text{hi},\; 1.0668\,\text{m},\; z_\text{hi}).
+\end{equation}
+\begin{itemize}[leftmargin=*]
+\item \textbf{Depth} is a prior, not a measurement: 42\,in (\code{BAY\_DEPTH\_M}, a standard upright frame depth) behind the front plane.
+\item The box also starts 10\,cm in \emph{front} of the plane (\code{CARGO\_OVERHANG\_M}), because pallets overhang the front beam by about 3\,in (5--7\,cm in the scenes) and that overhang is occupancy too.
+\end{itemize}
+The four edges of the opening each come from a different source (Table~\ref{tab:edges}).
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+Edge & Source & Rule \\
+\midrule
+left $x_\text{lo}$ & LiDAR points on the left upright mask & 99th percentile of $x$ over the points within $|y|<8$\,cm (the front post) \\
+right $x_\text{hi}$ & LiDAR points on the right upright mask & 1st percentile of $x$ over the same front-post band \\
+bottom $z_\text{lo}$, beam & beam-mask \emph{pixels} projected onto the plane & 99th percentile of $z$ over the pixels with $x_\text{lo}<x<x_\text{hi}$; then $+5$\,cm \\
+bottom $z_\text{lo}$, floor & LiDAR points on the floor mask & height of the RANSAC floor plane at $(x_\text{mid}, y{=}0)$; then $+5$\,cm \\
+bottom, missing & upright-mask pixels projected onto the plane & 1st percentile of $z$ (the foot of the uprights); then $+5$\,cm \\
+top $z_\text{hi}$, beam & beam-mask pixels projected onto the plane & 1st percentile of $z$ over the pixels with $x_\text{lo}<x<x_\text{hi}$ \\
+top, missing & upright-mask pixels projected onto the plane & 99th percentile of $z$ (the top of the uprights) \\
+\bottomrule
+\end{tabularx}
+\caption{Where each edge of the opening comes from. \code{EDGE\_PERCENTILE} = 1\%: a robust extreme that ignores the most extreme 1\% of stray points or pixels.}
+\label{tab:edges}
+\end{table}
+
+\subsection{Left and right edges: LiDAR points on the front post}
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=1.35]
+ % top view: x right, y up (into shelf)
+ \fill[plane!8] (-0.9,-0.38) rectangle (6.6,0.38);
+ \draw[plane!60,dashed] (-0.9,-0.38) -- (6.6,-0.38);
+ \draw[plane!60,dashed] (-0.9,0.38) -- (6.6,0.38);
+ \draw[plane,thick] (-0.9,0) -- (6.6,0) node[right,font=\small]{front plane $y=0$};
+ \draw[decorate,decoration={brace,amplitude=3pt}] (-1.0,-0.38) -- (-1.0,0.38) node[midway,left=3pt,font=\scriptsize,align=right]{front-post\\band $|y|<8$\,cm};
+ % posts: U-channels, front face at y=-0.2, open to the back
+ \foreach \x in {0,5} {
+   \fill[post] (\x,-0.2) rectangle ++(0.7,0.1);
+   \fill[post] (\x,-0.2) rectangle ++(0.1,0.8);
+   \fill[post] (\x+0.6,-0.2) rectangle ++(0.1,0.8);
+   \fill[post!55] (\x,2.3) rectangle ++(0.7,0.1);
+   \fill[post!55] (\x,2.3) rectangle ++(0.1,0.6);
+   \fill[post!55] (\x+0.6,2.3) rectangle ++(0.1,0.6);
+ }
+ % beam between the posts, recessed behind the post faces
+ \fill[beam] (0.7,-0.02) rectangle (5.0,0.12);
+ \node[font=\scriptsize,anchor=north] at (2.85,-0.42) {front beam (recessed $\approx$3.8\,cm behind the post faces)};
+ % LiDAR points: left post front face + inner side face, right post likewise
+ \foreach \xx in {0.1,0.25,0.4,0.55} \fill[red] (\xx,-0.23) circle (0.035);
+ \foreach \yy in {-0.12,0.02,0.16,0.3} \fill[red] (0.73,\yy) circle (0.035);
+ \foreach \xx in {5.15,5.3,5.45,5.6} \fill[blue] (\xx,-0.23) circle (0.035);
+ \foreach \yy in {-0.12,0.02,0.16,0.3} \fill[blue] (4.97,\yy) circle (0.035);
+ % points on the rear posts (seen through the holes): pale, ignored
+ \foreach \yy in {2.4,2.55,2.7} {\fill[red!40] (0.73,\yy) circle (0.035); \fill[blue!40] (4.97,\yy) circle (0.035);}
+ \node[font=\scriptsize,align=center,post!40!black] at (2.85,2.6) {rear posts: points seen through the\\perforations, deeper than 8\,cm $\Rightarrow$ ignored};
+ % edges
+ \draw[edge,very thick] (0.73,-0.7) -- (0.73,1.05) node[above,font=\small]{$x_\text{lo}=\pct{99}(x)$};
+ \draw[edge,very thick] (4.97,-0.7) -- (4.97,1.05) node[above,font=\small]{$x_\text{hi}=\pct{1}(x)$};
+ % sensor
+ \fill (2.85,-1.9) circle (0.06) node[below,font=\small]{camera / LiDAR};
+ \draw[ray,-{Latex}] (2.85,-1.9) -- (0.76,0.28);
+ \draw[ray,-{Latex}] (2.85,-1.9) -- (4.94,0.28);
+ \draw[-{Latex}] (-0.7,-1.8) -- (-0.1,-1.8) node[right,font=\scriptsize]{$x$};
+ \draw[-{Latex}] (-0.7,-1.8) -- (-0.7,-1.2) node[above,font=\scriptsize]{$y$};
+\end{tikzpicture}
+\caption{Top view of the left and right edges. The LiDAR hits each post's front face and its inner side face. Points within $|y|<8$\,cm of the plane are on the front post; points deeper in (pale) are on the rear post, seen through the perforations, and are ignored. The inner side face is a column of points at the true edge, so a robust extreme of $x$ lands on it.}
+\label{fig:posts}
+\end{figure}
+
+\paragraph{Why points and not pixels here.} The LiDAR is dense horizontally: 1024 columns, about 2\,cm apart at 4\,m. From an oblique view it hits the post's \emph{inner side face}, which is exactly the edge of the opening. Mask pixels projected onto the front plane would put that side face in the wrong place: a pixel on the side face lies \emph{behind} the plane, so projecting along its camera ray shifts it sideways into the opening. The $|y|<8$\,cm band (\code{UPRIGHT\_PLANE\_TOL}) keeps the front post's front and side faces and rejects the rear frame and the wall seen through the holes.
+
+\paragraph{Accuracy limit.} At typical ranges the post's side face is sampled by LiDAR columns about 2.3\,cm apart, so each side edge is only resolved to about $\pm0.9$\,in.
+
+\subsection{Top and bottom edges on beams: pixels projected onto the plane}
+
+\paragraph{Projecting a pixel onto the plane} (\code{pixels\_on\_plane}). For each mask pixel $(u,v)$, take the camera ray through the pixel centre and intersect it with the front plane:
+\begin{equation}
+\vect r = R\,K^{-1}\begin{pmatrix}u+\tfrac12\\ v+\tfrac12\\ 1\end{pmatrix},\qquad
+t = -\frac{\vect n\cdot\vect c + d}{\vect n\cdot\vect r},\qquad
+\vect q = \vect c + t\,\vect r\quad(t>0).
+\end{equation}
+$\vect q$ is then converted to bay coordinates, and only pixels landing between the uprights ($x_\text{lo}<x<x_\text{hi}$) are kept. This drops the parts of a beam mask that extend into neighbouring bays. If nothing is left, the code raises ``the beam mask does not span the opening''. That is what happens when GPT picks the neighbouring bay's beam.
+
+\paragraph{Why pixels and not points for the beams.} The LiDAR is coarse \emph{vertically}: its rings are 8--12\,cm apart at the beam, comparable to the beam's height. The lowest LiDAR point on a beam can sit anywhere up to one ring spacing above the true underside. Mask pixels are about 0.5\,cm apart there, so the pixel boundary resolves the edge far better, provided the pixel really lies on the front plane.
+
+\paragraph{The rule.} The lower beam's top edge is the 99th percentile of the projected $z$ values; the upper beam's underside is the 1st percentile.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=1.3]
+ % side view: y right (into shelf), z up
+ \draw[-{Latex}] (-4.7,2.4) -- (-4.0,2.4) node[right,font=\scriptsize]{$y$ (into the shelf)};
+ \draw[-{Latex}] (-4.7,2.4) -- (-4.7,3.1) node[above,font=\scriptsize]{$z$ (up)};
+ \fill[gray!25] (-4.8,-0.06) rectangle (3.2,0.0);
+ \node[font=\scriptsize,gray] at (-4.3,-0.25) {floor};
+ % front plane
+ \draw[plane,thick] (0,-0.05) -- (0,4.3) node[above,font=\small]{front plane $y=0$};
+ % box
+ \fill[green!50!black,opacity=0.07] (-0.25,0.9) rectangle (2.67,2.95);
+ \draw[green!40!black,dashed] (-0.25,0.9) rectangle (2.67,2.95);
+ \node[green!30!black,font=\scriptsize,align=center] at (1.42,1.45) {bay box, $y\in[-0.10,\,1.07]$\,m};
+ % lower beams
+ \fill[beam] (0,0.45) rectangle (0.14,0.62); \fill[beam] (2.27,0.45) rectangle (2.41,0.62);
+ \fill[brown!40] (0,0.62) rectangle (2.41,0.65);
+ % upper beams
+ \fill[beam] (0,2.95) rectangle (0.14,3.4); \fill[beam] (2.27,2.95) rectangle (2.41,3.4);
+ \node[font=\scriptsize] at (0.55,3.6) {front beam};
+ \node[font=\scriptsize] at (2.35,3.6) {rear beam};
+ % edge labels
+ \draw[edge,thick] (-0.7,2.95) -- (0.0,2.95); \node[font=\scriptsize,edge,left] at (-0.7,2.95) {$z_\text{hi}$};
+ \draw[edge,thick] (-0.7,0.62) -- (0.0,0.62); \node[font=\scriptsize,edge,left] at (-0.7,0.62) {lower beam top};
+ \node[font=\scriptsize,green!30!black,right] at (2.75,0.9) {box bottom $z_\text{lo}$};
+ \draw[decorate,decoration={brace,amplitude=3pt}] (2.75,0.62) -- (2.75,0.88) node[midway,right=3pt,font=\scriptsize]{};
+ \node[font=\scriptsize,right] at (2.95,0.68) {+5\,cm clearance};
+ % camera
+ \fill (-4.0,1.0) circle (0.07) node[below,font=\small]{camera};
+ % ray to front beam underside
+ \draw[ray,thick] (-4.0,1.0) -- (0.0,2.95);
+ \fill[ray] (0,2.95) circle (0.05);
+ % ray to rear beam underside
+ \draw[ray!60,thick,dashed] (-4.0,1.0) -- (2.27,2.95);
+ \fill[red] (2.27,2.95) circle (0.05);
+ \coordinate (X) at ($(-4.0,1.0)!{4.0/6.27}!(2.27,2.95)$);
+ \fill[red] (X) circle (0.055);
+ \draw[red,-{Latex}] (-2.0,3.3) node[above,font=\scriptsize,align=center]{rear-beam pixel projected onto\\the front plane: lands too low} -- ($(X)+(-0.07,-0.06)$);
+ \draw[<->,red,thick] (0.3,2.95) -- (0.3,{1.0+1.95*4.0/6.27}) node[midway,right,font=\scriptsize]{error};
+\end{tikzpicture}
+\caption{Side view through the bay. A beam pixel is projected along its camera ray onto the front plane. For the front beam's underside (blue) the projection is exact. A pixel that actually shows the rear beam, 0.9\,m behind the plane, lands much lower (red); see Section~\ref{sec:issues}. The box starts 5\,cm above the lower bound.}
+\label{fig:cast}
+\end{figure}
+
+\subsection{Bottom edge on the floor: a LiDAR floor plane}
+Projecting floor pixels onto the vertical front plane would not give the floor height: the floor is horizontal and extends in front of the plane. For a lower bound with \code{is\_floor} set, \code{floor\_height} does the following:
+\begin{enumerate}[leftmargin=*]
+\item Take the visible LiDAR points on the floor mask. Keep those near the bay: $x$ within 1.5\,m of the opening, and $y$ from 1.5\,m in front of the plane to the back of the bay (\code{FLOOR\_REGION\_M}). If fewer than 10 remain, use all floor points.
+\item Fit a RANSAC plane $\vect n_f\cdot\vect p+d_f=0$. Reject it if it tilts more than 10$^\circ$ from the bay's $\vect z$ (\code{FLOOR\_MAX\_TILT\_DEG}): the mask is then on something else.
+\item Evaluate the plane's height at the front-centre of the opening, $\vect b$ = bay point $(x_\text{mid},0,0)$:
+\begin{equation}
+z_\text{lo} = -\frac{\vect n_f\cdot\vect b + d_f}{\vect n_f\cdot\vect z}.
+\end{equation}
+\end{enumerate}
+Before the floor mask existed, a floor-level bay had no lower bound. It fell back to the foot of the uprights, which the percentile trims by about 6\,cm, putting the bottom about 2.4\,in too high. With the floor plane the bottom-edge error on floor bays is $-0.02$\,in on average (Section~\ref{sec:accuracy}).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{figs/bay37_floor_hist.png}
+\caption{The LiDAR points on each picked mask, in bay coordinates, for a floor-level bay (hard scene\_001 bay 37). Uprights: histogram of $x$; the purple outline is the front-post band used for the edge. Upper beam: points and projected pixels (teal) over $z$; the edge is the 1st percentile of the pixels. Floor: the spread over about 20\,cm is the 3$^\circ$ tilt of the single-beam plane, not a sloped floor; the plane's height at the opening is correct.}
+\label{fig:floorhist}
+\end{figure}
+
+\subsection{Fallbacks and checks}
+\begin{itemize}[leftmargin=*]
+\item \textbf{Missing upper bound}: top of the uprights. \textbf{Missing lower bound}: foot of the uprights. Both use upright-mask pixels projected onto the plane.
+\item \textbf{Errors raised}:
+  \begin{itemize}
+  \item no front-post points on an upright;
+  \item $x_\text{lo}\ge x_\text{hi}$;
+  \item a beam mask with no pixels between the uprights;
+  \item no horizontal floor plane;
+  \item $z_\text{lo}\ge z_\text{hi}$.
+  \end{itemize}
+\end{itemize}
+
+%=====================================================================================================
+\section{Step 3: the occupancy grid}
+
+\subsection{What a cell means}
+The grid is a top-down view of the box: 1\,cm cells (\code{GRID\_CELL\_M}) over $x\in[x_\text{lo},x_\text{hi}]$ and $y\in[-0.10,1.0668]$. Each cell stands for the whole \emph{column} of the opening above it, from $z_\text{lo}$ to $z_\text{hi}$. Its state is:
+\begin{itemize}[leftmargin=*]
+\item \textbf{OCCUPIED} (1): at least one LiDAR point, from any scan, inside the box projects into the cell.
+\item \textbf{FREE} (0): the column was seen to be empty (the exact rule depends on the variant below).
+\item \textbf{UNKNOWN} ($-1$): neither.
+\end{itemize}
+FREE needs \emph{positive evidence}, a LiDAR ray that passed through the space. A cell nothing was seen through stays UNKNOWN rather than being assumed empty. This keeps the grid conservative: a false FREE could lead to a false ``fits''.
+
+\subsection{Two variants}
+Both variants clip every ray, from the sensor origin $\vect o$ to its return $\vect b$, to the box with a slab test (\code{\_clip\_rays}), giving $[t_\text{in},t_\text{out}]$. They then sample it at fixed steps (\code{\_ray\_samples}).
+
+\paragraph{\code{occupancy\_grid\_2d}: project first.}
+\begin{enumerate}[leftmargin=*]
+\item Mark OCCUPIED cells from the points.
+\item Consider only rays that cross the box and whose return lies beyond it ($t_\text{out}<1$). Sample each every 2.5\,mm in $x$--$y$.
+\item If no sample falls on an OCCUPIED cell, mark every cell on the ray FREE. A blocked ray frees nothing, so the cells in front of an obstacle stay UNKNOWN rather than being guessed.
+\end{enumerate}
+\emph{Flaw:} a ray that passes \emph{over} a load, or through a pallet's fork pocket, never projects onto an occupied cell, so it marks the load's whole column FREE. On the sweep datasets 10\% of the truly occupied cells became FREE this way.
+
+\paragraph{\code{occupancy\_grid\_3d}: trace first (used).}
+\begin{enumerate}[leftmargin=*]
+\item OCCUPIED is kept at the 1\,cm grid resolution, exactly as above.
+\item Free space is traced in 3D voxels of $5\times5\times8$\,cm (\code{FREE\_VOXEL\_M}). The voxels are coarser than the grid because the rays are: neighbouring rays are about 2\,cm apart across and 2.5--7\,cm apart vertically at 2--6\,m, so a 1\,cm voxel is rarely crossed at all.
+\item A voxel is \emph{hit} if a point falls in it. It is \emph{crossed} if a ray sample (every 1\,cm) passes through it, up to 3\,cm before the ray's return (\code{FREE\_STOP\_M}, 3$\times$ the LiDAR noise).
+\item A cell is FREE if it is not OCCUPIED and \emph{every} voxel of its column is crossed and not hit. The cell maps to the voxel column containing its centre.
+\end{enumerate}
+A point beats any number of crossing rays. A ray passing over a load frees only the voxels above the load, so the load's column stays UNKNOWN. Unlike the 2D variant, a ray that ends inside the box still frees the voxels before its return. FREE stops up to one voxel (5\,cm) short of an object, which is conservative.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=1.0]
+\foreach \ox/\ttl in {0/{project first (2D)},7.6/{trace first (3D), used}} {
+ \begin{scope}[xshift=\ox cm]
+ \node[font=\small\bfseries] at (2.6,3.45) {\ttl};
+ \draw[green!40!black,dashed] (0,0) rectangle (5.2,2.8);
+ \fill[brown!50] (2.0,0) rectangle (3.4,1.3);
+ \node[font=\scriptsize] at (2.7,0.65) {load};
+ \fill (-1.4,1.9) circle (0.06) node[left,font=\scriptsize]{sensor};
+ \draw[ray,thick,-{Latex}] (-1.4,1.9) -- (5.8,1.5);
+ \end{scope}}
+ % 2D: entire columns along the ray marked free, including load column
+ \foreach \i in {0,...,25} \fill[green!60] (0.2*\i,-0.35) rectangle ++(0.2,0.2);
+ \node[font=\scriptsize,align=left,anchor=north west] at (0,-0.45) {grid row under the ray: \textbf{all FREE},\\including the load's column (wrong)};
+ % 3D: voxel grid; crossed voxels along ray above load
+ \begin{scope}[xshift=7.6cm]
+ \foreach \i in {0,...,12} \foreach \j in {0,...,6} \draw[gray!40] (0.4*\i,0.4*\j) rectangle ++(0.4,0.4);
+ \foreach \i in {0,...,12} \fill[ray!25] (0.4*\i,{1.5+0.4*(12-\i)/12*0.5}) rectangle ++(0.4,0.4);
+ \foreach \i in {0,...,25} {\pgfmathsetmacro\xc{0.2*\i+0.1}
+   \ifdim \xc pt>2.0pt \ifdim \xc pt<3.4pt \fill[black] (0.2*\i,-0.35) rectangle ++(0.2,0.2); \else \fill[gray!45] (0.2*\i,-0.35) rectangle ++(0.2,0.2); \fi \else \fill[gray!45] (0.2*\i,-0.35) rectangle ++(0.2,0.2); \fi}
+ \node[font=\scriptsize,align=left,anchor=north west] at (0,-0.45) {one ray crosses only one voxel per column: columns stay\\UNKNOWN until every voxel is crossed; the load is OCCUPIED};
+ \end{scope}
+\end{tikzpicture}
+\caption{Side view of one ray passing over a load. Project first marks the load's column FREE. Trace first only marks the voxels the ray crossed. A column becomes FREE once rays have crossed every voxel in it without a return, which needs several rays at different heights (in practice, several scans).}
+\label{fig:grid}
+\end{figure}
+
+\paragraph{Incremental use.} \code{OccupancyGrid3D} keeps the three arrays (occupied cells, hit voxels, crossed voxels). \code{add(scan)} ORs in one scan; \code{grid()} returns the same grid as \code{occupancy\_grid\_3d} over all scans added so far. The teleop uses this to update the grid live as the robot drives past the bay.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{figs/bay57_grid_crop.png}
+\caption{Grids for hard\_25 scene\_002 bay 57 with true masks. Left to right: one scan, 2D; 11-scan sweep, 2D; 11-scan sweep, 3D; ground truth. Grey UNKNOWN, white FREE, black OCCUPIED. One scan leaves most of the box UNKNOWN. The sweep frees almost all the empty space. Note the 2D variant's thin FREE streaks through the load.}
+\label{fig:gridex}
+\end{figure}
+
+%=====================================================================================================
+\section{Step 4: the fit decision (not implemented)}
+\code{check\_clearance} runs steps 1--3 and then raises \code{NotImplementedError}. The output type is fixed (\code{interface.CargoFitVerdict}): \code{is\_sure} (false triggers a next-best-view) and \code{fits\_additional}.
+
+The proposed rule, discussed but not yet coded:
+\begin{itemize}[leftmargin=*]
+\item Find the free gaps along the beam ($x$) over the cargo's depth.
+\item Compare each gap $G$ with the cargo width $w$ plus the NFPA 13 clearances (3\,in to each upright, 6\,in between loads): slack $= G - w - \text{required}$.
+\item ``Doesn't fit'' is trustworthy as soon as the OCCUPIED evidence rules every gap out.
+\item ``Fits'' needs a gap whose cells are FREE. Any UNKNOWN blob inside the gap, beyond a 5\,cm fuzz strip next to objects, makes the answer \code{is\_sure=False}.
+\item The height check compares $z_\text{hi}-z_\text{lo}$ with the cargo height.
+\end{itemize}
+
+%=====================================================================================================
+\section{Current accuracy}\label{sec:accuracy}
+
+\subsection{The bay box}
+Table~\ref{tab:box} covers the 47 bays of the two hard datasets: the reference scan only, the current code (floor-aware), and both true masks and GPT's picks (\code{results/2026-11-30\_0743*\_grid\_viz\_*\_boxfit}). Signed errors are estimate minus truth. For the top edge, negative means the box is too short, which is conservative.
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}l c cccc@{}}
+\toprule
+& & \multicolumn{4}{c}{typical $|$error$|$ / worst $|$error$|$ (in)}\\
+\cmidrule(l){3-6}
+Masks & boxes built & left & right & bottom & top \\
+\midrule
+true masks, all bays & 47/47 & 0.42 / 1.22 & 0.37 / 0.84 & 0.06 / 0.23 & 3.29 / 5.27 \\
+GPT picks, all 4 correct & 27/27 & 0.29 / 2.64 & 0.28 / 0.83 & 0.06 / 0.26 & 2.26 / 10.43 \\
+GPT picks, all bays & 36/47 & 0.41 / 10.3 & 0.30 / 0.85 & 0.07 / 115 & 2.21 / 123 \\
+\bottomrule
+\end{tabular}
+\caption{Box edge error. ``Typical'' is the median. With true masks the top edge is always low: mean $-3.1$\,in, range $-5.3$ to $-0.1$\,in.}
+\label{tab:box}
+\end{table}
+
+\subsection{The occupancy grid}
+Table~\ref{tab:grid} is from the Nov 28 sweep run with true masks (\code{results/2026-11-28\_185512\_grid\_viz\_truth\_sweep}). The grid logic has not changed since.
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}ll ccc@{}}
+\toprule
+dataset & config & truly free cells: free / occ / unk & FREE precision & truly occ cells marked FREE \\
+\midrule
+hard\_25 & 1 scan, 2D & 49\% / 0\% / 51\% & 87\% & 10\% \\
+         & sweep, 2D  & 95\% / 0\% / 5\%  & 93\% & 10\% \\
+         & sweep, 3D  & 75\% / 0\% / 25\% & 98\% & 2\% \\
+hard     & 1 scan, 2D & 42\% / 0\% / 58\% & 85\% & 10\% \\
+         & sweep, 2D  & 98\% / 0\% / 2\%  & 93\% & 10\% \\
+         & sweep, 3D  & 75\% / 0\% / 25\% & 99\% & 1\% \\
+\bottomrule
+\end{tabular}
+\caption{Cell outcomes pooled over all bays. FREE precision is the share of FREE cells that are truly free. With one scan and the 3D variant (the Nov 30 run), 26\% (hard) and 41\% (hard\_25) of the truly free cells are FREE, at 98\% precision.}
+\label{tab:grid}
+\end{table}
+The trade-off is clear: trace-first gives up some FREE coverage (75\% vs 95--98\%) to cut the false-FREE rate on occupied cells from 10\% to 1--2\%. Since a false FREE is the error that can produce a wrong ``fits'', that trade is the right one for a safety check.
+
+%=====================================================================================================
+\section{Known issues and planned fixes}\label{sec:issues}
+
+\begin{issuebox}{1. Rear-beam pixels pull the top edge down (hard-25 scene 000 bay 63, scene 006 bay 96)}
+SAM 3's ``horizontal beam'' mask for the upper beam can also cover small slivers of the shelf's \emph{rear} beam, seen through the gap under the shelf. In bay 63 these are 166 of 6,963 pixels, in five small pieces (Figure~\ref{fig:pieces}).
+\begin{itemize}[leftmargin=*]
+\item Those pixels really lie 0.91\,m behind the front plane, at the right height (2.59\,m).
+\item The camera is 1.6\,m below the beam and 4.4\,m in front of it. Projecting the rear-beam pixels onto the front plane lowers them by about $1.59\times0.91/5.32\approx0.27$\,m (Figure~\ref{fig:cast}).
+\item They are 2.4\% of the mask, more than the 1\% the percentile ignores, so the top edge lands among them: 10.4\,in too low.
+\end{itemize}
+\textbf{Planned fix}: take the top edge from the LiDAR points on the beam mask within a band around the plane (about $-3$ to $+15$\,cm, which keeps the beam's underside), when the underside is clearly above the sensor. Keep the projected pixels otherwise. Tested on both bays, the error drops to $-0.11$ and $-0.04$\,in. The pixel projection error scales with (beam height $-$ camera height), so the pixel method is safe exactly where the LiDAR method is not available.
+\end{issuebox}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{figs/bay63_pieces.png}
+\caption{Bay 63. Left: the upper-beam mask; magenta pieces are the rear beam. Right: their true 3D position from the depth image (dots) vs where they land when projected onto the front plane ($\times$).}
+\label{fig:pieces}
+\end{figure}
+
+\begin{issuebox}{2. The top edge is biased low by about 3 in, even with true masks}
+The underside edge of the projected pixels sits below the true underside on every bay ($-0.1$ to $-5.3$\,in). This is conservative (only false ``doesn't fit''). The LiDAR-band edge of issue 1 also removes most of it on raised bays.
+\end{issuebox}
+
+\begin{issuebox}{3. Fallbacks make the box far too big when GPT misses a beam}
+A missing upper beam falls back to the top of the uprights (+123\,in on one bay). A missing lower beam falls back to their foot ($-55$ and $-115$\,in). A box that is too big can produce a false ``fits''.
+
+\textbf{Planned fix}: on raised bays, return ``can't tell'' (\code{is\_sure=False}) instead of falling back.
+\end{issuebox}
+
+\begin{issuebox}{4. Single-beam planes tilt 3--4$^\circ$}
+With only one beam (floor bays where GPT gives the floor as the lower bound), the plane's rotation about the beam axis is poorly constrained. The bay frame leans with it.
+
+\textbf{Possible fix}: constrain the front plane to be vertical, so only its yaw and offset are fitted.
+\end{issuebox}
+
+\begin{issuebox}{5. Wrong picks that never reach the grid (11 of 47 bays with GPT)}
+Ten bays failed because GPT picked the neighbouring bay's beam: none of its pixels fall between the uprights, so the error is raised. One floor bay failed because GPT missed the upper beam, and the floor alone cannot give the front plane. These count as pipeline failures in the evaluation.
+\end{issuebox}
+
+%=====================================================================================================
+\appendix
+\section{Design choices at a glance}
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\textwidth}{@{}p{2.3cm} X X@{}}
+\toprule
+Step & What the code does & Natural alternative, and why it was not used \\
+\midrule
+Mask--point match & project + z-buffer visibility from the LiDAR points & project only: points behind posts (seen by the sweep scans) land on the masks \\
+Front plane & RANSAC on beam points only & include uprights: post masks hold side faces and see-through points; include floor: horizontal, says nothing about the face \\
+Bay frame & $z$ = gravity projected onto the plane & true gravity: the box would not be aligned with the face; this matters when the plane is tilted (issue 4) \\
+Left / right & LiDAR points on the front post, robust extreme & projected pixels: side-face pixels shift into the opening on oblique views \\
+Top / bottom on beams & mask pixels projected onto the plane & LiDAR points: rings 8--12\,cm apart are too coarse (but see issue 1: the LiDAR underside works when visible) \\
+Bottom on floor & LiDAR floor plane at the opening & projected pixels: the floor is not on the vertical plane \\
+Depth & 42\,in prior + 10\,cm front overhang & measure the back: usually hidden by the loads \\
+Free space & per-scan rays from their own origins, 3D voxels, column rule & merged cloud: loses ray origins; 2D projection: frees load columns (10\% false FREE) \\
+Edges & 1st / 99th percentile & min / max: one stray pixel or point decides; mean / line fit: biased by the part's own extent \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Constants}
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}l l l@{}}
+\toprule
+Constant & Value & Role \\
+\midrule
+\code{BAY\_DEPTH\_M} & 1.0668\,m & box depth behind the front plane (42\,in) \\
+\code{CARGO\_OVERHANG\_M} & 0.10\,m & box starts this far in front of the plane \\
+\code{EDGE\_PERCENTILE} & 1\% & share of extreme points / pixels ignored per edge \\
+\code{UPRIGHT\_PLANE\_TOL} & 0.08\,m & front-post band, $|y|$ \\
+\code{SUPPORT\_CLEARANCE} & 0.05\,m & box bottom above the lower bound \\
+\code{VISIBLE\_RADIUS\_PX} / \code{VISIBLE\_BAND} & 3\,px / 0.10\,m & z-buffer neighbourhood and depth band \\
+\code{PLANE\_TOL} (RANSAC) & 0.015\,m & inlier distance, 300 iterations \\
+\code{MIN\_SEED\_POINTS} & 10 & minimum points for a plane \\
+\code{FLOOR\_REGION\_M} / \code{FLOOR\_MAX\_TILT\_DEG} & 1.5\,m / 10$^\circ$ & local floor region, floor tilt limit \\
+\code{GRID\_CELL\_M} & 0.01\,m & grid cell \\
+\code{FREE\_VOXEL\_M} & $0.05\times0.05\times0.08$\,m & free-space voxel \\
+\code{FREE\_STOP\_M} & 0.03\,m & rays free voxels up to this far before the return \\
+\code{RAY\_STEP\_M} / \code{FREE\_RAY\_STEP\_M} & 2.5\,mm / 1\,cm & ray sampling step (2D / 3D) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Where things live}
+\begin{itemize}[leftmargin=*]
+\item \code{lidar\_backend/clearance\_check.py}: steps 0--3 and \code{check\_clearance}.
+\item \code{lidar\_backend/surface\_ransac.py}: \code{ransac\_plane}, \code{to\_camera}, \code{MIN\_SEED\_POINTS}.
+\item \code{lidar\_backend/scan\_fusion.py}: \code{LidarScan}, odometry noise, planar ICP.
+\item \code{interface/interface.py}: \code{BayCubeQuery}, \code{FrontBoundaryMask}, \code{CargoFitVerdict}.
+\item \code{vlm\_frontend/grid\_viz.py}: box and grid evaluation against the scene truth.
+\item \code{vlm\_frontend/mask\_points\_viz.py}: per-mask point plots and histograms (Figures~\ref{fig:points} and~\ref{fig:floorhist}).
+\item \code{isaac\_sim/teleop\_rack.py}: live use, building \code{OccupancyGrid3D} incrementally.
+\end{itemize}
+
+\end{document}

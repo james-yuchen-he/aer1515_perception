@@ -1,0 +1,570 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{lmodern}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsthm,mathtools,bm}
+\usepackage{booktabs,tabularx,array}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage{enumitem}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black,citecolor=blue!50!black]{hyperref}
+\setlength{\emergencystretch}{3em}
+\setlist{itemsep=2pt,topsep=4pt}
+
+\theoremstyle{plain}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\theoremstyle{definition}
+\newtheorem{assumption}{Assumption}
+\renewcommand{\theassumption}{A\arabic{assumption}}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\p}{\bm{p}}
+\newcommand{\n}{\bm{n}}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\const}[1]{\textsf{#1}}
+\newcommand{\FREE}{\textsc{free}}
+\newcommand{\OCC}{\textsc{occ}}
+\newcommand{\UNK}{\textsc{unknown}}
+\DeclareMathOperator*{\argmin}{arg\,min}
+\DeclareMathOperator*{\argmax}{arg\,max}
+\DeclareMathOperator{\dist}{dist}
+
+\title{Surface Estimation from LiDAR Point Clouds\\[3pt]
+\large Architecture review of the AER1515 pallet free-space backend}
+\date{22 November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent The backend turns seed pixels from any front end, plus one LiDAR scan, into a metric description of a
+pallet's free deck: a deck plane, the payload standing on it, a footprint rectangle with per-side edge evidence, and a
+three-state occupancy grid. This review states the formulation of every step exactly as implemented in
+\code{lidar\_backend/}, derives each threshold from the sensor model, lists every assumption with the evidence for and
+against it, and summarises the measured accuracy. With oracle seeds the deck plane is recovered to 0.2\,cm (median),
+98--99\,\% of the cells marked \FREE\ are bare deck, and the free surface reaches F@2cm $= 0.916$ on good views; with
+SAM~3 ``pallet'' masks as seeds it reaches $0.955$ (simple scenes) and $0.964$ (cluttered warehouse scenes).
+The review also names what is not yet built (the integer count) and the known failure modes.
+\end{abstract}
+
+\tableofcontents
+\bigskip
+
+%===================================================================================================================
+\section{Scope and interface}
+
+\paragraph{Task.} ``How many more boxes of a known size fit on this pallet, in a single layer?'' The system is split
+at one interface: a \emph{front end} (oracle, RoboPoint/Molmo pointing, SAM~3 segmentation, VLM-prompted SAM)
+returns seed pixels on the free deck; the \emph{backend} reviewed here turns them into metric geometry.
+
+\paragraph{Inputs.}
+\begin{itemize}
+  \item A LiDAR scan $\mathcal{P} = \{\p_i\}_{i=1}^{M} \subset \R^3$ in the world frame ($M \approx 86$k--102k).
+  \item Camera intrinsics $\bm{K}$ and pose $\bm{T}_{wc}$; LiDAR pose $\bm{T}_{w\ell}$ (beam layout for one step).
+  \item Seed pixels $\mathcal{S} = \{\bm{s}_k\} \subset \R^2$ from a front end.
+\end{itemize}
+
+\paragraph{Outputs.}
+\begin{itemize}
+  \item Deck plane $\Pi = \{\bm{x} : \n^\top\bm{x} + d = 0\}$, $\|\n\| = 1$, $n_z > 0$.
+  \item Deck surface points $S \subseteq \mathcal{P}$ and payload points $O \subseteq \mathcal{P}$.
+  \item Footprint rectangle (orientation $\theta^\ast$, extent in its frame) and a status per side:
+        \emph{edge located}, \emph{edge bracketed}, \emph{blocked} or \emph{unknown}.
+  \item Occupancy grid $G$ with cells in $\{\FREE, \OCC, \UNK\}$, 2\,cm resolution.
+\end{itemize}
+
+\paragraph{Out of scope here.} The front ends, and the counting step (packing the box footprint into the grid), which
+is designed but not yet implemented (Section~\ref{sec:open}).
+
+%===================================================================================================================
+\section{Design principles}
+
+\begin{enumerate}[label=\textbf{P\arabic*}]
+  \item \textbf{One fixed backend, many front ends.} The backend has no learned parameters and a fixed random seed, so
+        a change in the result is attributable to the front end. The oracle front end gives the upper bound.
+  \item \textbf{Ground truth is quarantined.} \code{scene.json} and the LiDAR labels are read only by the oracle
+        front end and by the scoring code. No estimation step reads them.
+  \item \textbf{Three-valued output; errors on the safe side.} Space that was not observed is \UNK, never \FREE.
+        \OCC\ overrides \FREE. Edges are reported as intervals when they cannot be pinned down. A wrong \FREE\ cell
+        could put a box on another box; a wrong \UNK\ cell only lowers a bound.
+  \item \textbf{Every threshold comes from the sensor model.} Each constant is derived from the range noise, the scan
+        pattern or the pallet geometry (Table~\ref{tab:constants}), not tuned on the results.
+  \item \textbf{Abstain rather than guess.} Too few LiDAR points near the seeds produces ``no estimate''.
+  \item \textbf{Reproducible runs.} Each run writes \code{results/<date\_time>\_<name>/} with the command, the working
+        directory and the MD5 of every code file used.
+\end{enumerate}
+
+%===================================================================================================================
+\section{Sensor model and derived constants}
+
+\paragraph{LiDAR.} OS0-128-like: 128 channels evenly spaced over $[-45^\circ, 45^\circ]$, so adjacent channels are
+$\delta = 90^\circ/127 \approx 0.709^\circ$ apart; 1024 columns; mounted 25\,cm above the camera, level. Each range is
+$\tilde r = r + \varepsilon$ with $\varepsilon \sim \mathcal{N}(0, \sigma^2)$, $\sigma = 1$\,cm, along the beam only.
+Camera: pinhole \cite{hz2004}, $960\times720$\,px, $f \approx 831$\,px, no distortion; extrinsics exact.
+
+\begin{lemma}[Noise normal to the deck]\label{lem:sigperp}
+A return from a horizontal surface, along a beam with depression angle $\alpha$, is displaced along the surface normal
+by $\varepsilon \sin\alpha$. Its standard deviation is
+\begin{equation}
+  \sigma_\perp = \sigma\sin\alpha \in [0.26, 0.71]\ \text{cm} \quad \text{for } \alpha \in [15^\circ, 45^\circ].
+\end{equation}
+\end{lemma}
+\begin{proof}
+The measured point is $\tilde\p = \p + \varepsilon\,\hat{\bm{d}}$, with $\hat{\bm{d}}$ the unit beam direction.
+Its signed distance to the plane changes by $\varepsilon\,\n^\top\hat{\bm{d}}$, and $|\n^\top\hat{\bm{d}}| = \sin\alpha$
+for $\n = \hat{\bm{z}}$.
+\end{proof}
+\noindent The LiDAR's lower field-of-view edge is $-45^\circ$, so $\alpha \le 45^\circ$ and $\sigma_\perp \le 0.71$\,cm
+on every deck return.
+
+\begin{table}[h]
+\centering\small
+\caption{Backend constants and where each value comes from.}\label{tab:constants}
+\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+constant & value & derivation \\
+\midrule
+\const{SEED\_RADIUS\_PX} & 12 px & $\approx 4.3$\,cm at 3\,m ($12z/f$); masks seed every 6\,px so neighbourhoods overlap \\
+\const{FRONT\_BAND} & 0.30 m & removes returns behind the camera-visible surface (25\,cm sensor offset) \\
+\const{MIN\_SEED\_POINTS} & 10 & 3 points always define a plane; fewer than 10 gave meaningless fits \\
+\const{PLANE\_TOL} $\tau$ & 1.5 cm & $\ge 2.1\,\sigma_\perp$; below the 2.2\,cm drop to stringers seen through slat gaps \\
+\const{LINK\_DIST} $\ell$ & 0.15 m & on-deck ring spacing 8--20\,cm; along a ring 1--2\,cm \\
+\const{OBSTACLE\_H} & 4 cm & $4\sigma \ge 5.6\,\sigma_\perp$ \\
+\const{TOUCH\_MAX\_H} & 0.5 m & boxes $\le 0.35$\,m; excludes ceilings and racks (Section~\ref{sec:history}) \\
+\const{DROP} & 5 cm & above the 2.2\,cm slat-gap drop, below the 14.4\,cm drop to the floor \\
+\const{EDGE\_TIGHT} & 6 cm & ``located'' if the gap to the first lower point is below this \\
+\const{K\_EVIDENCE} & 3 & use the 3rd-nearest evidence point: two strays cannot decide \\
+\const{LOOK\_OUT}, \const{END\_MARGIN} & 1 m, 5 cm & evidence strip beyond a side; trimmed so corners belong to one side \\
+\const{CELL} & 2 cm & two-sigma resolution; matches the scoring threshold \\
+\const{CLOSE\_CELLS} $r$ & 4 & closes gaps up to $2r$ cells $= 16$\,cm (Lemma~\ref{lem:closing}) \\
+\const{MAX\_BEAM\_GAP} & 0.4 m & keeps the beam-pair argument valid (Proposition~\ref{prop:beampair}) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+%===================================================================================================================
+\section{Pipeline}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[node distance=0.55cm, box/.style={draw, rounded corners=2pt, align=center, fill=gray!6,
+  minimum height=1.05cm, text width=2.15cm, font=\small}, >={Stealth[length=2mm]}]
+\node[box] (a) {1. seed\\neighbours};
+\node[box, right=of a] (b) {2. RANSAC\\plane};
+\node[box, right=of b] (c) {3. connected\\growth};
+\node[box, right=of c] (d) {4. TLS\\refit};
+\node[box, below=0.8cm of a] (e) {5. payload\\on the deck};
+\node[box, right=of e] (f) {6. footprint\\rectangle};
+\node[box, right=of f] (g) {7. side\\evidence};
+\node[box, right=of g, fill=orange!12] (h) {8. occupancy\\grid};
+\draw[->] (a) -- (b); \draw[->] (b) -- (c); \draw[->] (c) -- (d);
+\draw[->] (d.south) |- ++(0,-0.4) -| (e.north);
+\draw[->] (e) -- (f); \draw[->] (f) -- (g); \draw[->] (g) -- (h);
+\end{tikzpicture}
+\caption{Backend steps. Steps 1--7 are in \code{surface\_ransac.py} (\code{estimate\_from\_seeds}); step 8 is
+\code{occupancy\_grid.py}.}
+\end{figure}
+
+Throughout, $h_i = \n^\top\p_i + d$ is the signed height of point $i$ above the current deck plane and
+$\pi(\p) \in \R^2$ is the horizontal ($x,y$) part of $\p$.
+
+%-------------------------------------------------------------------------------------------------------------------
+\subsection{Step 1: seed neighbours}
+Let $\bm{u}_i$ be the projection of $\p_i$ into the image and $z'_i$ its depth along the optical axis. With
+$\rho = 12$\,px and $b = 0.30$\,m,
+\begin{align}
+  V &= \{\, i : z'_i > 0.1\ \text{m},\ \bm{u}_i \text{ inside the image} \,\}, \\
+  N_k &= \{\, i \in V : \|\bm{u}_i - \bm{s}_k\| < \rho \,\}, \\
+  N_k^\ast &= \{\, i \in N_k : z'_i < \textstyle\min_{j \in N_k} z'_j + b \,\}, \qquad
+  N = \textstyle\bigcup_k N_k^\ast .
+\end{align}
+If $|N| < 10$ the backend returns ``not enough LiDAR support'' and no estimate.
+
+\begin{assumption}\label{as:front}
+Within $\rho$ pixels and $b$ metres of a seed, the nearest LiDAR surface is the surface the camera sees at the seed.
+\end{assumption}
+\noindent The front band exists because the LiDAR is 25\,cm higher than the camera and sees over box edges: a return
+can project onto a seed while lying behind what the camera sees there.
+
+%-------------------------------------------------------------------------------------------------------------------
+\subsection{Step 2: RANSAC plane}
+RANSAC \cite{fischler1981}: for 300 hypotheses, draw distinct $\bm{a}, \bm{b}, \bm{c}$ from $\{\p_i\}_{i \in N}$ and set
+\begin{equation}
+  \n = \frac{(\bm{b} - \bm{a}) \times (\bm{c} - \bm{a})}{\|(\bm{b} - \bm{a}) \times (\bm{c} - \bm{a})\|}, \qquad d = -\n^\top\bm{a},
+\end{equation}
+skipping near-collinear triples ($\|\cdot\| < 10^{-9}$). The consensus is
+$C(\n, d) = |\{ i \in N : |\n^\top\p_i + d| < \tau \}|$ with $\tau = 1.5$\,cm; the best hypothesis is kept and
+oriented so that $n_z > 0$. The random generator has a fixed seed, so the result is deterministic.
+
+\paragraph{Choice of $\tau$.} By Lemma~\ref{lem:sigperp}, $\tau / \sigma_\perp \ge 2.1$, so at least
+$\operatorname{erf}(2.1/\sqrt2) \approx 96.5\,\%$ of deck returns are inliers (99.7\,\% at $\alpha = 30^\circ$).
+Returns from the stringers seen through the 3\,cm slat gaps lie 2.2\,cm lower; between 8\,\% and 16\,\% of them still
+fall inside $\tau$, but they are few and their effect on the plane is below the measured height error.
+
+\begin{proposition}[Sampling failure]\label{prop:ransac}
+Let $w$ be the fraction of $N$ on the deck. For $|N|$ large, the probability that none of the 300 hypotheses is drawn
+entirely from the deck is
+\begin{equation}
+  P_{\text{miss}} \approx (1 - w^3)^{300}.
+\end{equation}
+\end{proposition}
+\noindent Numerically: $w = 0.2 \Rightarrow 9\times10^{-2}$; $w = 0.3 \Rightarrow 3\times10^{-4}$;
+$w = 0.39 \Rightarrow 1\times10^{-8}$. The lowest deck share observed with SAM~3 mask seeds is $0.39$. Two caveats keep
+this honest. First, three deck points from one scan ring are nearly collinear and give a poorly constrained plane; the
+consensus score discards such hypotheses, so the effective $w$ is somewhat lower than the raw deck share. Second,
+sampling is not the real risk; the real risk is the next assumption.
+
+\begin{assumption}\label{as:dominant}
+The deck is the plane with the largest support among the seed neighbours $N$.
+\end{assumption}
+\noindent RANSAC returns the best-supported plane, which is the deck only under \ref{as:dominant}. SAM~3 masks also
+cover the pallet's side faces (36--40\,\% of mask pixels), but those faces are vertical and split over several planes,
+and the deck still dominates: the right plane was found on 21 of 21 pallets. \ref{as:dominant} fails when seeds land
+on box tops (scene\_009 P1, plane 20.8\,cm high), and this is \emph{not detected} today (Section~\ref{sec:open}).
+
+%-------------------------------------------------------------------------------------------------------------------
+\subsection{Step 3: connected growth}
+Over the whole cloud, let $C = \{ i : |\n^\top\p_i + d| < \tau \}$ and build the graph on $C$ with an edge $i$--$j$
+whenever $\|\p_i - \p_j\| < \ell = 0.15$\,m. The surface $S$ is the union of the connected components that contain a
+point of $N$.
+
+\begin{assumption}\label{as:rings}
+On the deck, neighbouring scan rings are less than $\ell$ apart, and neighbouring pallets are at least $\ell$ apart.
+\end{assumption}
+\noindent The second half is what separates pallets that share the same 0.144\,m deck height. Where rings are farther
+apart than $\ell$ (far pallets), the surface stops growing: recall drops, precision does not.
+
+\paragraph{Single-pass weakness.} Growth uses the RANSAC plane once. If that plane is tilted by $\varepsilon$, a deck
+point at horizontal distance $\varrho$ from where the plane is pinned is off by $\varrho\tan\varepsilon$, and drops out
+once this exceeds $\tau$:
+\begin{equation}
+  \varrho_{\max} \approx \tau / \varepsilon \;=\; 66\ \text{cm at}\ \varepsilon = 1.3^\circ, \qquad 11\ \text{cm at}\ \varepsilon = 7.5^\circ .
+\end{equation}
+This explains the under-grown surfaces from small RoboPoint seed patches (tilts of $1.3^\circ$--$7.5^\circ$). The fix,
+alternating refit and regrowth until $S$ stops changing, is planned.
+
+%-------------------------------------------------------------------------------------------------------------------
+\subsection{Step 4: total-least-squares refit}
+\begin{equation}
+  \bm{c} = \frac{1}{|S|}\sum_{i\in S}\p_i, \qquad
+  \n = \argmin_{\|\n\|=1} \sum_{i \in S} \bigl(\n^\top(\p_i - \bm{c})\bigr)^2, \qquad d = -\n^\top\bm{c}.
+\end{equation}
+The minimiser is the right singular vector of $[\p_i - \bm{c}]_{i\in S}$ with the smallest singular value. This is the
+maximum-likelihood plane for isotropic Gaussian noise; here the noise lies along the beams, so it is not exactly the
+MLE, but $\sigma_\perp \le 0.71$\,cm over thousands of points makes the difference immaterial. No robust loss is used
+because the inputs are already inliers. Measured: height error at most 0.16\,cm and tilt at most $0.45^\circ$ on the
+warehouse scenes (SAM~3 seeds); median 0.2\,cm with oracle seeds on good views.
+
+%-------------------------------------------------------------------------------------------------------------------
+\subsection{Step 5: payload on the deck}
+Let $A = \{ i : h_i > 4\ \text{cm} \}$ and cluster $A$ by connected components with links shorter than $\ell$.
+A cluster $K$ is payload if
+\begin{equation}
+  \exists\, i \in K : \quad h_i \le 0.5\ \text{m} \quad\text{and}\quad \min_{j \in S}\|\pi(\p_i) - \pi(\p_j)\| < 8\ \text{cm},
+\end{equation}
+and $O$ is the union of the payload clusters. A deck return exceeds $4$\,cm only with probability
+$\Pr(Z > 4/0.71) \approx 10^{-8}$, so no deck noise becomes payload. Boxes on other pallets do not touch this deck and
+are excluded.
+
+\begin{assumption}\label{as:payload}
+Payload stands 4\,cm to 0.5\,m above the deck where it touches it (boxes are 0.20--0.35\,m tall).
+\end{assumption}
+
+%-------------------------------------------------------------------------------------------------------------------
+\subsection{Step 6: footprint rectangle}
+Let $Q = \{\pi(\p_i) : i \in S \cup O\}$ and $\bm{R}(\theta)$ the 2D rotation. The rectangle frame has axes
+$\bm{a} = (\cos\theta, \sin\theta)$ and $\bm{b} = (-\sin\theta, \cos\theta)$, and
+\begin{equation}
+  \theta^\ast = \argmin_{\theta \in \{0^\circ, 0.5^\circ, \dots, 89.5^\circ\}}
+  \prod_{k \in \{a,b\}} \Bigl( \max_{\bm{q}\in Q} q_k(\theta) - \min_{\bm{q}\in Q} q_k(\theta) \Bigr),
+  \qquad \bigl(q_a, q_b\bigr)(\theta) = \bm{R}(\theta)^\top\bm{q} .
+\end{equation}
+The footprint is $[a^-, a^+] \times [b^-, b^+]$ in that frame. A rectangle repeats every $90^\circ$, so the search
+covers all orientations, with quantisation error at most $0.25^\circ$. (The exact optimum has one side collinear with an
+edge of the convex hull \cite{freeman1975}; the grid search is simpler and its error is far below the measured
+$0.4^\circ$ median.)
+
+\paragraph{Why deck \emph{and} payload.} The visible deck alone is often cut diagonally by box shadows, and the
+smallest rectangle around a triangle is rotated $30^\circ$--$40^\circ$ the wrong way. Adding the payload fixes the
+orientation. An alternative based on boundary points lining up was worse (scan rings also form lines) and was reverted.
+
+\begin{assumption}\label{as:level}
+The deck is nearly level (tilt $\varphi < 3^\circ$), so the rectangle is fitted in world $x$--$y$. Lengths are then
+shortened by $\cos\varphi$, at most $0.14\,\%$.
+\end{assumption}
+\begin{assumption}\label{as:footprint}
+The footprint is the deck plus its payload: the deck is rectangular and the payload does not overhang it.
+\end{assumption}
+
+%-------------------------------------------------------------------------------------------------------------------
+\subsection{Step 7: side evidence}
+For a side with axis $k \in \{a,b\}$, outward sign $s \in \{\pm1\}$ and last deck coordinate $e$ ($a^+$, $a^-$, $b^+$ or
+$b^-$), each point's distance past the side is $\beta_i = s\,(q_{i,k} - e)$. Consider the strip
+$0 < \beta_i < 1$\,m whose other coordinate lies within the side's extent, trimmed by 5\,cm at each end, and define
+\begin{align}
+  \lambda &= \text{3rd-smallest } \beta_i \text{ in the strip with } h_i < -5\ \text{cm} \quad\text{(first lower evidence)}, \\
+  \mu &= \text{3rd-smallest } \beta_i \text{ in the strip with } h_i > 4\ \text{cm} \quad\text{(first upper evidence)}.
+\end{align}
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+condition & status & meaning \\
+\midrule
+$\mu$ exists and ($\mu < \lambda$ or no $\lambda$) & blocked & an object stands there; the deck may continue under it \\
+$\lambda < 6$\,cm & edge located & true edge within 6\,cm of $e$ \\
+$\lambda \ge 6$\,cm & edge bracketed & true edge $\in [e, e + \lambda]$ \\
+neither & unknown & shadow or outside the field of view \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{assumption}\label{as:drop}
+A return more than 5\,cm below the deck plane, beyond a side, means the deck has ended (floor at $-14.4$\,cm, side
+faces). A hole in the deck would violate this.
+\end{assumption}
+\noindent Measured: located edges within about 0.1\,cm (median); 78 of 82 brackets contain the true edge (2\,cm
+scoring slack for noise and slat side faces).
+
+%-------------------------------------------------------------------------------------------------------------------
+\subsection{Step 8: occupancy grid}
+Cells of $2$\,cm in the $(a,b)$ frame cover the footprint, widened by $\lambda$ on every bracketed side. Let
+$\operatorname{mark}(X)$ be the cells holding at least one point of $X$, and let $\operatorname{close}_r$ be $r$
+dilations followed by $r$ erosions with the 4-neighbour cross (the grid is padded by $r$ first). Then
+\begin{align}
+  \OCC  &= \operatorname{fill\_holes}\bigl(\operatorname{close}_4(\operatorname{mark}(O))\bigr), \\
+  \FREE &= \operatorname{close}_4\bigl(\operatorname{mark}(S \cup B)\bigr) \setminus \OCC, \\
+  \UNK  &= \text{all other cells},
+\end{align}
+where $B$ are the beam-pair samples of Proposition~\ref{prop:beampair}. $\operatorname{fill\_holes}$ fills
+background regions not connected to the grid border: a box top has no hole in its middle.
+
+\begin{lemma}[Closing]\label{lem:closing}
+$r$ iterations of the 4-neighbour cross equal one dilation by the diamond $D_r = \{(i,j) : |i| + |j| \le r\}$, so
+$\operatorname{close}_r$ is the morphological closing by $D_r$ \cite{serra1982}. It is extensive
+($X \subseteq \operatorname{close}_r(X)$) and idempotent. A background cell survives only if some translate of $D_r$
+containing it lies entirely in the background; hence a straight gap along a grid axis is filled when its width is at
+most $2r$ cells and kept when it is at least $2r + 1$. With $r = 4$: gaps up to 16\,cm close.
+\end{lemma}
+\noindent The gap that matters is between scan rings, 8--20\,cm on the deck: closing bridges most of it, and the
+beam-pair rule bridges the rest with evidence rather than morphology.
+
+\begin{proposition}[Beam-pair free space]\label{prop:beampair}
+Let $\p_1, \p_2 \in S$ be returns from the same LiDAR column (so both beams lie in one vertical plane) and adjacent
+channels, at horizontal ranges $r_1 < r_2$ from the LiDAR, which is at height $H$ above the deck. Let $\alpha_2$ be the
+far beam's depression angle and $\Delta = r_2 - r_1$. Then every object standing on the segment $\p_1\p_2$ that is
+taller than
+\begin{equation}
+  h^\ast = \frac{H\Delta}{r_2} = \Delta\tan\alpha_2
+\end{equation}
+would have blocked beam~2. Hence, if all objects are taller than $h^\ast$, the segment is bare deck.
+\end{proposition}
+\begin{proof}
+Beam 2 travels in a straight line from height $H$ to the deck at horizontal range $r_2$, so at horizontal range
+$\varrho$ its height above the deck is $h(\varrho) = H(1 - \varrho/r_2)$, decreasing in $\varrho$. On
+$[r_1, r_2]$ it is largest at $\varrho = r_1$, where $h(r_1) = H(r_2 - r_1)/r_2 = \Delta\tan\alpha_2$ since
+$\tan\alpha_2 = H/r_2$. An object on the segment with height above $h(\varrho)$ at its position intersects the beam
+before $\p_2$, contradicting the return at $\p_2$.
+\end{proof}
+
+\paragraph{The bound in this rig.} With $r = H\cot\alpha$ and adjacent channels $\delta$ apart,
+$\Delta \approx H\delta/\sin^2\alpha$ and $h^\ast \approx 2H\delta/\sin 2\alpha$, which shrinks as $\alpha$ grows to
+$45^\circ$. Both $\Delta$ and $h^\ast$ fall as $\alpha$ grows, so the largest admissible $h^\ast$ occurs where the cap
+$\Delta < 0.4$\,m binds:
+\begin{equation}
+  \sin^2\alpha^\ast = \frac{H\delta}{0.4\ \text{m}}, \qquad h^\ast_{\max} = 0.4\ \text{m}\cdot\tan\alpha^\ast .
+\end{equation}
+The highest camera in any dataset is 2.2\,m, so $H \le 2.2 + 0.25 - 0.144 = 2.306$\,m, giving
+$\alpha^\ast \approx 15.5^\circ$ and $h^\ast_{\max} \approx 11.1$\,cm. The shortest box is 20\,cm: a margin of
+$1.8\times$. Each admissible segment contributes 21 samples ($\le 2$\,cm apart) to $B$.
+
+\begin{assumption}\label{as:beampair}
+Obstacles on the deck are at least 20\,cm tall; the deck is flat between the two hits; each beam returns its first
+hit. The rule is applied to deck returns only: on box tops, beam~2 passes over the hidden gap behind the nearer box.
+\end{assumption}
+
+\paragraph{A known artefact.} The diamond fills inside corners next to boxes with a $45^\circ$ triangle (legs of about
+8\,cm). Because \OCC\ overrides \FREE, this cuts a notch out of \FREE. The effect can only lower a count, never raise
+it.
+
+%===================================================================================================================
+\section{Evaluation methodology}\label{sec:eval}
+
+\paragraph{Ground truth $G$.} Exact, from \code{scene.json}: 1\,cm samples on the deck top ($z = 0.144$\,m, treated
+as solid; slat gaps ignored), kept if (i) not under a box, (ii) at elevation $\ge -45^\circ$ from the LiDAR, and
+(iii) the segment from the LiDAR to the sample crosses no box on any pallet (slab test). $G$ is the free deck the
+LiDAR \emph{could} see, so the metric isolates the backend.
+
+\paragraph{Estimate $E$.} Each \FREE\ cell is split into $2\times2$ samples 1\,cm apart and lifted onto the fitted
+plane, $z = -(n_x x + n_y y + d)/n_z$. A wrong plane height is therefore wrong everywhere.
+
+\paragraph{Metric.} With 3D nearest-neighbour distances,
+\begin{equation}
+  P(\tau) = \frac{|\{\bm{e} \in E : \dist(\bm{e}, G) \le \tau\}|}{|E|}, \qquad
+  R(\tau) = \frac{|\{\bm{g} \in G : \dist(\bm{g}, E) \le \tau\}|}{|G|}, \qquad
+  F(\tau) = \frac{2PR}{P + R},
+\end{equation}
+reported at $\tau \in \{1, 2, 5\}$\,cm with headline $\tau = 2$\,cm ($2\sigma$, one cell). Both sets are sampled by
+area, so the score does not depend on LiDAR density. A pallet with no estimate scores $F = 0$; summaries are given over
+all pallets (system view) and over pallets with an estimate (backend view). Chamfer distance (unbounded, in metres)
+and Wasserstein distance (needs equal mass) were considered and rejected.
+
+\paragraph{Oracle seeds.} Up to 5 deck points per empty slot (the centre and four points halfway to the corners), kept
+if the camera ray reaches them without hitting a box. This is the upper bound for a pointing front end.
+
+\paragraph{Mask seeds.} A mask is eroded by 3\,px (keeping seeds off the rim, where the 25\,cm sensor offset lets floor
+and box returns project in) and sampled every 6\,px. For scoring, each mask's estimate is assigned to the pallet it
+scores best against. This assignment uses ground truth and is \emph{evaluation only}; the estimate itself never does.
+A deployed system would assign by geometry, e.g.\ footprint overlap.
+
+%===================================================================================================================
+\section{Evidence}\label{sec:evidence}
+
+\begin{table}[h]
+\centering\small
+\caption{Free-surface accuracy. ``Oracle F'' is the oracle-seeded backend on the same pallets (paired comparison).}
+\begin{tabular}{@{}llcccc@{}}
+\toprule
+seeds & scenes & F@2cm & oracle F & $P$ & $R$ \\
+\midrule
+oracle            & 20 multi-pallet, good views        & 0.916 & --    & 0.996 & 0.855 \\
+RoboPoint points  & 8 simple                           & 0.61  & 0.95  & --    & --    \\
+SAM~3 ``pallet''  & 8 simple, 10 pallets               & 0.955 & 0.937 & 0.995 & 0.923 \\
+SAM~3 ``pallet''  & 8 warehouse, 11 pallets            & 0.964 & 0.916 & 0.996 & 0.935 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering\small
+\caption{Geometry with oracle seeds (20 multi-pallet scenes, good views).}
+\begin{tabular}{@{}ll@{}}
+\toprule
+quantity & result \\
+\midrule
+deck height error (median) & 0.2 cm \\
+footprint orientation error (median) & $0.4^\circ$ \\
+footprint rectangle precision / recall & 98\,\% / 94\,\% \\
+located edges, position error (median) & $\approx 0.1$ cm \\
+bracketed edges containing the truth & 78 of 82 \\
+\FREE\ cells that are bare deck & 98--99\,\% (0\,\% on a box) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent\textbf{Reading the numbers.} Precision is 0.995--0.996 in every row: what is lost is recall, mostly thin
+slivers next to boxes that cannot hold a box, and far rings that do not connect. SAM~3 exceeds the oracle because
+oracle seeds are at most five per empty slot: deck strips cut off from the empty slots by boxes form separate
+components with no seed, and only the dense mask seeds reach them. RoboPoint loses on points that land off the deck
+(2 of 8 scenes) and on the single-pass tilt weakness.
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\textwidth]{../results/2026-11-19_surface_ransac/pallet_multi_scenes/scene_000/surface_ransac_p0.png}
+\caption{Steps 1--7 on \code{pallet\_multi\_scenes/scene\_000}, pallet P0, oracle seeds. Left: estimated deck surface
+(green) projected into the image. Right, top-down: surface points, the fitted footprint, and the per-side status with
+its evidence (blue: returns below the deck; red: above). Height error $-0.1$\,cm, angle error $+0.4^\circ$.}
+\label{fig:ransac}
+
+\vspace{1em}
+\includegraphics[width=0.95\textwidth]{../results/2026-11-19_occupancy_grid/pallet_multi_scenes/scene_000/occupancy_p0.png}
+\caption{Step 8 on the same pallet. Left: estimated grid (green \FREE, brown \OCC, grey \UNK). Right: truth with the
+estimated \FREE\ region outlined. 99\,\% of \FREE\ cells are bare deck; 87\,\% of the bare deck is found; the rest is
+\UNK, not wrongly \FREE.}
+\label{fig:grid}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{../results/2026-11-21_164546_masks_to_surface/warehouse_scenes/scene_000/masks_to_surface.png}
+\caption{SAM~3 ``pallet'' masks as seeds in a warehouse scene with racks and about 140 rack items. Left: mask outlines
+and estimated \FREE\ surface per mask. Right, top-down: visible deck found (green), missed (blue), wrong (red).
+F@2cm $0.98$ and $1.00$ for the two pallets.}
+\label{fig:warehouse}
+\end{figure}
+
+%===================================================================================================================
+\section{Issues found and how they were handled}\label{sec:history}
+
+\begin{enumerate}
+  \item \textbf{Rotated footprints} (2026-11-19). The rectangle around the visible deck alone turned $30^\circ$--$40^\circ$
+        under diagonal shadows. Fixed by fitting deck $\cup$ payload. A boundary-alignment alternative was tried and
+        reverted.
+  \item \textbf{Ceiling counted as payload} (2026-11-21). In the warehouse scenes the ceiling, walls and racks formed
+        one connected cluster within 8\,cm horizontally of the deck, so the whole room (93,590 points) became payload,
+        the footprint covered the room and the grid had no \FREE\ cells: $F = 0$ on 5 of 11 pallets for both SAM~3 and
+        oracle seeds. Fixed with \const{TOUCH\_MAX\_H} $= 0.5$\,m. \emph{Regression check:} occupancy results for all
+        44 multi-pallet estimates and the simple-scene SAM~3 run were byte-identical to before.
+  \item \textbf{Under-grown surfaces from small seed patches} (2026-11-21). Diagnosed as the single-pass tilt
+        weakness of Step~3; fix designed, not yet applied.
+  \item \textbf{Inside-corner notch} (2026-11-20). Diagnosed as closing plus a scan-ring observation gap; fix
+        candidates: a square structuring element, or extending the beam-pair rule to a deck hit followed by a low hit
+        on a box side.
+\end{enumerate}
+\noindent The pattern matters for confidence: new, harder scenes exposed a backend assumption (an open sky), the cause
+was isolated to one line, and the fix was verified not to change any earlier result.
+
+%===================================================================================================================
+\section{Assumption register}
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\textwidth}{@{}l >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}p{3.3cm} >{\raggedright\arraybackslash}X@{}}
+\toprule
+id & assumption & holds in simulation? & risk on real data \\
+\midrule
+S1 & Pinhole camera; exact LiDAR--camera extrinsics & by construction & a $0.1^\circ$ error shifts $\approx 1.5$\,px; 1\,cm at 3\,m $\approx 2.8$\,px (vs.\ 12\,px radius) \\
+S2 & Range noise only, $\sigma = 1$\,cm; no dropouts, multipath, divergence & by construction & dark or shiny wrap loses returns: more \UNK, fewer seeds \\
+\ref{as:front} & Nearest surface near a seed is the camera-visible one & yes & larger sensor offsets need a wider band \\
+\ref{as:dominant} & Deck is the dominant plane among seed neighbours & 21/21 SAM~3; fails on scene\_009 P1 & seeds on box tops: wrong surface, undetected \\
+\ref{as:rings} & Rings $< 15$\,cm apart on the deck; pallets $\ge 15$\,cm apart & good views & far pallets under-grow; touching pallets merge \\
+\ref{as:payload} & Payload 4\,cm to 0.5\,m above the deck where it touches & yes (boxes 0.20--0.35\,m) & sheets under 4\,cm invisible \\
+\ref{as:level} & Deck tilt $< 3^\circ$ & yes & sloped floors: small length bias \\
+\ref{as:footprint} & Footprint = deck $\cup$ payload & yes & overhanging or wrapped loads \\
+\ref{as:drop} & Return $> 5$\,cm below the deck beyond a side = edge & yes & broken boards, holes \\
+\ref{as:beampair} & Obstacles between beam pairs $\ge 20$\,cm tall & yes & low clutter marked \FREE \\
+T1 & Identical boxes of known size; truth = empty grid slots & by construction & mixed loads, rotated packing \\
+T2 & Static scene, one frame and one sweep & yes & moving forklifts and people \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+%===================================================================================================================
+\section{Open issues}\label{sec:open}
+
+\begin{enumerate}
+  \item \textbf{The integer count is not built.} Design: pack the box footprint into \FREE\ for a lower bound and into
+        $\FREE \cup \UNK$ (including bracketed strips) for an upper bound; answer ``can't tell'' when they differ.
+  \item \textbf{Wrong surface is not detected} (\ref{as:dominant}). Planned check: when the plane is at box-top height,
+        look for a larger plane one box height below.
+  \item \textbf{Single growth pass} (Step 3). Planned: alternate refit and regrowth until $S$ is stable.
+  \item \textbf{Inside-corner notch} (Step 8). Conservative, but can lower the count.
+  \item \textbf{No estimate on 10 of 54 multi-pallet pallets:} 7 have no camera-visible empty slot, 3 have fewer than
+        10 LiDAR points. These are correct abstentions, scored as $F = 0$.
+  \item \textbf{Simulation only.} S1, S2 and \ref{as:beampair} are untested on a real sensor.
+\end{enumerate}
+
+%===================================================================================================================
+\section{Conclusion}
+
+The backend is a short chain of classical, inspectable steps. Each has an explicit formulation, each threshold follows
+from the sensor model or the pallet geometry, and the one inference that marks space \FREE\ without a return in it is
+backed by a proof with a $1.8\times$ margin. Its errors are biased towards caution: \FREE\ is 98--99\,\% correct, unseen
+space stays \UNK, and edges are reported as intervals. Given seeds on the deck, it recovers the plane to millimetres and
+the free surface to F@2cm 0.92--0.96 across three datasets, including cluttered warehouse scenes. What remains is
+well defined: the bounded count, a wrong-surface check, iterative regrowth, and validation on real sensor data.
+
+\begin{thebibliography}{9}
+\bibitem{fischler1981} M.~A.~Fischler and R.~C.~Bolles, ``Random sample consensus: a paradigm for model fitting with
+applications to image analysis and automated cartography,'' \emph{Communications of the ACM}, 24(6):381--395, 1981.
+\bibitem{freeman1975} H.~Freeman and R.~Shapira, ``Determining the minimum-area encasing rectangle for an arbitrary
+closed curve,'' \emph{Communications of the ACM}, 18(7):409--413, 1975.
+\bibitem{serra1982} J.~Serra, \emph{Image Analysis and Mathematical Morphology}, Academic Press, 1982.
+\bibitem{hz2004} R.~Hartley and A.~Zisserman, \emph{Multiple View Geometry in Computer Vision}, 2nd ed., Cambridge
+University Press, 2004.
+\end{thebibliography}
+
+\end{document}
